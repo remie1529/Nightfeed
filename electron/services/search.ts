@@ -139,6 +139,60 @@ function sizeOkForAuto(
   return true;
 }
 
+/**
+ * Pre-download metadata check invoked as soon as WebTorrent receives the file list (at 0% downloaded).
+ * Rejects torrents whose main video file is already known to be below `minSizeMb` or `minimum` resolution
+ * so Nightfeed skips them immediately instead of downloading gigabytes first.
+ */
+export function checkMetadataQuality(
+  videoFileName: string,
+  videoFileSize: number,
+  torrentName: string,
+  quality?: QualityRules
+): { ok: true } | { ok: false; reason: string } {
+  if (!quality) return { ok: true };
+  if (!Number.isFinite(videoFileSize) || videoFileSize <= 0) return { ok: true };
+
+  const detectedRes = detectResolution(videoFileName) || detectResolution(torrentName);
+
+  if (detectedRes && quality.minimum && resolutionRank(detectedRes) < resolutionRank(quality.minimum)) {
+    return {
+      ok: false,
+      reason: `Resolution ${detectedRes} is below minimum ${quality.minimum}`,
+    };
+  }
+
+  if (quality.minSizeMb) {
+    if (detectedRes) {
+      const minMb = quality.minSizeMb[detectedRes] || 0;
+      if (minMb > 0 && videoFileSize < minMb * 1024 * 1024) {
+        return {
+          ok: false,
+          reason: `File too small for ${detectedRes} (${Math.round(videoFileSize / 1024 / 1024)} MB < ${minMb} MB)`,
+        };
+      }
+    } else {
+      // Resolution not labeled in name: only reject if smaller than the lowest required floor across all allowed resolutions.
+      const minRank = quality.minimum ? resolutionRank(quality.minimum) : 1;
+      const allowed: Resolution[] = (['720p', '1080p', '2160p'] as Resolution[]).filter(
+        (r) => resolutionRank(r) >= minRank
+      );
+      const floors = allowed.map((r) => quality.minSizeMb[r] || 0);
+      if (floors.length > 0 && floors.every((mb) => mb > 0)) {
+        const lowestMinMb = Math.min(...floors);
+        if (videoFileSize < lowestMinMb * 1024 * 1024) {
+          return {
+            ok: false,
+            reason: `File too small (${Math.round(videoFileSize / 1024 / 1024)} MB < ${lowestMinMb} MB min)`,
+          };
+        }
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
 export function rankResults(
   results: SearchResult[],
   preferred: Resolution,

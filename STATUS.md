@@ -1,6 +1,12 @@
 # Nightfeed status
 
-**Current:** v2.4.48 — Fast, sharp movie posters (CDN resizing, viewport lazy-loading, deduplicated/capped poster cache, crisp 2:3 card sizing).
+**Current:** v2.4.49 — Pre-download min-size & resolution checks (before starting Download best / MCP auto-pick and at 0% on torrent metadata `ready`).
+
+# Status v2.4.49
+
+## Fixed
+- Movie **Download best** and MCP auto-pick now enforce `minSizeMb`, minimum resolution, seeders, and junk filters before adding a torrent
+- WebTorrent checks exact video file size and labeled resolution on `ready` (0% downloaded) to reject undersized torrents immediately instead of downloading them first
 
 # Status v2.4.48
 

@@ -185,6 +185,8 @@ const api = {
     candidates?: Array<{ magnet: string; infoHash?: string; title?: string }>;
     ignoreMinSize?: boolean;
   }): Promise<unknown> => ipcRenderer.invoke('download:startMovie', payload),
+  downloadBestMovie: (tmdbId: number): Promise<unknown> =>
+    ipcRenderer.invoke('download:bestMovie', tmdbId),
 
   getTelegramStatus: (): Promise<TelegramStatus> => ipcRenderer.invoke('telegram:status'),
   sendTelegramTest: (): Promise<{ ok: boolean; error?: string }> =>

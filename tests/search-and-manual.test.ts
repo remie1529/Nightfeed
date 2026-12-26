@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  checkMetadataQuality,
   filterQualityResults,
   filterUpgradeResults,
   isMultiEpisodePack,
@@ -115,5 +116,61 @@ test('manual torrent guessing handles show episode titles and year-titled movies
   assert.deepEqual(
     movieGuessFromTorrentName('Blade.Runner.2049.2017.1080p.BluRay'),
     { title: 'Blade Runner 2049', year: 2017 }
+  );
+});
+
+test('checkMetadataQuality rejects undersized and below-minimum torrents at 0% metadata', () => {
+  const MB = 1024 * 1024;
+  const rules = {
+    preferred: '1080p' as const,
+    minimum: '720p' as const,
+    minSizeMb: { '720p': 1500, '1080p': 4000, '2160p': 8000 },
+  };
+
+  // Exact scenario from log: YTS 1080p at 1941 MB vs 4000 MB minimum
+  const small1080 = checkMetadataQuality(
+    'Bad.Day.2026.1080p.WEBRip.x264-YTS.mp4',
+    1941 * MB,
+    'Bad Day (2026) [1080p] [WEBRip] [5.1] [YTS.GG]',
+    rules
+  );
+  assert.equal(small1080.ok, false);
+  if (!small1080.ok) assert.match(small1080.reason, /1941 MB < 4000 MB/);
+
+  // Valid 1080p above minimum passes
+  assert.deepEqual(
+    checkMetadataQuality('Bad.Day.2026.1080p.WEB-DL.mkv', 4500 * MB, 'Bad Day 2026 1080p', rules),
+    { ok: true }
+  );
+
+  // Below minimum resolution (720p when minimum is 1080p) is rejected immediately
+  const strict1080 = { ...rules, minimum: '1080p' as const };
+  const tooLowRes = checkMetadataQuality(
+    'Bad.Day.2026.720p.WEBRip.mp4',
+    2500 * MB,
+    'Bad Day 2026 720p',
+    strict1080
+  );
+  assert.equal(tooLowRes.ok, false);
+
+  // Unlabeled file smaller than lowest allowed resolution floor (900 MB < 1500 MB) is rejected
+  const unlabeledTiny = checkMetadataQuality('Bad.Day.2026.mkv', 900 * MB, 'Bad Day 2026', rules);
+  assert.equal(unlabeledTiny.ok, false);
+
+  // Unlabeled file between 720p floor (1500 MB) and 1080p floor (4000 MB) waits for ffprobe
+  assert.deepEqual(
+    checkMetadataQuality('Bad.Day.2026.mkv', 2000 * MB, 'Bad Day 2026', rules),
+    { ok: true }
+  );
+
+  // Manual pick with ignoreMinSize (all minSizeMb = 0) passes regardless of size
+  const manualRules = {
+    preferred: '1080p' as const,
+    minimum: '720p' as const,
+    minSizeMb: { '720p': 0, '1080p': 0, '2160p': 0 },
+  };
+  assert.deepEqual(
+    checkMetadataQuality('Bad.Day.2026.1080p.YTS.mp4', 1760 * MB, 'Bad Day 2026 1080p', manualRules),
+    { ok: true }
   );
 });

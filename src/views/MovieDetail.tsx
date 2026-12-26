@@ -148,24 +148,7 @@ export default function MovieDetail({
     setSearching(true);
     setError(null);
     try {
-      const res = (await window.torrentAPI.searchMovieTorrents(tmdbId)) as {
-        results: SearchResult[];
-        query: string;
-        error?: string;
-      };
-      if (!res.results?.length) {
-        setError(res.error || 'No torrents found for preferred resolution.');
-        return;
-      }
-      await window.torrentAPI.startMovieDownload({
-        tmdbId,
-        magnet: res.results[0].magnet,
-        candidates: res.results.map((r) => ({
-          magnet: r.magnet,
-          infoHash: r.infoHash,
-          title: r.title,
-        })),
-      });
+      await window.torrentAPI.downloadBestMovie(tmdbId);
       await refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.4.49
+
+### Fixed
+- Torrents that are below the configured minimum file size (or minimum resolution) are now rejected **before** downloading instead of after finishing 100%:
+  - Movie **Download best** and MCP auto-pick (`downloadMovie` / `downloadEpisode`) now apply full quality rules (`minSizeMb`, minimum resolution, min seeders, junk filter) before starting and when building fallback candidates
+  - WebTorrent now checks the main video file's exact byte size and labeled resolution as soon as torrent metadata arrives (`ready`, at 0% downloaded), immediately skipping undersized torrents even when an indexer omitted or misreported the size
+
 ## 2.4.48
 
 ### Improved & Fixed

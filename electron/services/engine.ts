@@ -6,7 +6,7 @@ import { DownloadItem, Movie, Resolution, Show, TorrentCandidate } from '../type
 import { buildEpisodePath, buildMoviePath, sanitizeName } from './paths';
 import { writeEpisodeNfos, writeMovieNfos, writeTvShowNfo } from './nfo';
 import type { QualityRules } from './search';
-import { resolutionRank } from './search';
+import { checkMetadataQuality, resolutionRank } from './search';
 import { probeVideoFile } from './video-probe';
 import { patchTcpConnectUnicastIf } from './unicast-if';
 
@@ -915,6 +915,8 @@ export class DownloadEngine extends EventEmitter {
       this.emitUpdateNow();
       this.ensurePeerStatsTimer();
       torrent.on('ready', () => {
+        if (torrent.infoHash && !item.infoHash) item.infoHash = torrent.infoHash;
+        if (torrent.name) item.name = torrent.name;
         const mapped = (torrent.files || []).map((f: any) => ({
           name: f.name,
           length: f.length,
@@ -923,6 +925,19 @@ export class DownloadEngine extends EventEmitter {
         if (mapped.length && shouldRejectBadPayload(mapped)) {
           void this.handleRejectExe(id, item, torrent);
           return;
+        }
+        const bestVideo = pickVideoFile(mapped);
+        if (bestVideo && opts.quality) {
+          const preCheck = checkMetadataQuality(
+            bestVideo.name,
+            bestVideo.length,
+            torrent.name || item.name || '',
+            opts.quality
+          );
+          if (!preCheck.ok) {
+            void this.handleRejectExe(id, item, torrent, preCheck.reason);
+            return;
+          }
         }
         this.selectVideoOnly(torrent);
       });
@@ -1047,6 +1062,8 @@ export class DownloadEngine extends EventEmitter {
       this.emitUpdateNow();
       this.ensurePeerStatsTimer();
       torrent.on('ready', () => {
+        if (torrent.infoHash && !item.infoHash) item.infoHash = torrent.infoHash;
+        if (torrent.name) item.name = torrent.name;
         const mapped = (torrent.files || []).map((f: any) => ({
           name: f.name,
           length: f.length,
@@ -1055,6 +1072,19 @@ export class DownloadEngine extends EventEmitter {
         if (mapped.length && shouldRejectBadPayload(mapped)) {
           void this.handleRejectExe(id, item, torrent);
           return;
+        }
+        const bestVideo = pickVideoFile(mapped);
+        if (bestVideo && opts.quality) {
+          const preCheck = checkMetadataQuality(
+            bestVideo.name,
+            bestVideo.length,
+            torrent.name || item.name || '',
+            opts.quality
+          );
+          if (!preCheck.ok) {
+            void this.handleRejectExe(id, item, torrent, preCheck.reason);
+            return;
+          }
         }
         this.selectVideoOnly(torrent);
       });

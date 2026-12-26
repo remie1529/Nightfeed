@@ -4232,6 +4232,40 @@ function registerIpc() {
     ) => startPickedMovie(payload)
   );
 
+  ipcMain.handle('download:bestMovie', async (_e, tmdbId: number) => {
+    assertVpnAllowsTorrents();
+    const settings = getSettings();
+    const movie = getMovies().find((m) => m.tmdbId === tmdbId);
+    if (!movie) throw new Error('Movie not found');
+    const mRoots = movieRoots(settings);
+    if (!mRoots.length) throw new Error('Set a movie library folder in Settings');
+    const preferred = (movie.preferredResolution ||
+      settings.defaultMovieResolution ||
+      settings.defaultResolution) as Resolution;
+    const res = await searchMovieTorrents(
+      settings,
+      movie.title,
+      movie.releaseYear,
+      preferred,
+      { imdbId: movie.imdbId, releaseDate: movie.releaseDate }
+    );
+    const rules = qualityRules('movie', preferred);
+    const triedList = loadTriedForMovie(tmdbId);
+    const pool = filterResultsSkippingTried(res.results || [], triedList);
+    const triedSkipped = (res.results?.length || 0) - pool.length;
+    const best = pickAutoDownload(pool, preferred, 'movie', rules);
+    if (!best?.magnet) {
+      const summary = summarizeAutoRejects(pool, preferred, 'movie', rules, { triedSkipped });
+      throw new Error(res.error && !(res.results?.length) ? res.error : `No matching torrent found (${summary})`);
+    }
+    const candidates = toHealthyPreferredCandidates(pool, preferred, 'movie');
+    return startPickedMovie({
+      tmdbId,
+      magnet: best.magnet,
+      candidates,
+    });
+  });
+
   ipcMain.handle('backup:export', async () => {
     const data = exportBackupData();
     const { canceled, filePath } = await dialog.showSaveDialog({
@@ -4608,19 +4642,28 @@ function buildMcpApi() {
     },
     downloadEpisode: async (input: { mazeId: number; season: number; episode: number; magnet?: string; ignoreMinSize?: boolean }) => {
       let magnet = input.magnet || '';
+      let candidates: TorrentCandidate[] | undefined;
+      const show = getShows().find((item) => item.tmdbId === input.mazeId);
+      if (!show) throw new Error('Show not found');
       if (!magnet) {
         const settings = getSettings();
-        const show = getShows().find((item) => item.tmdbId === input.mazeId);
-        if (!show) throw new Error('Show not found');
         const preferred = (show.preferredResolution || settings.defaultResolution) as Resolution;
         const res = await searchEpisodeTorrents(settings, show.name, input.season, input.episode, preferred, {
           imdbId: show.imdbId,
           mazeId: show.tmdbId,
         });
-        magnet = res.results?.[0]?.magnet || '';
-        if (!magnet) throw new Error(res.error || 'No torrents found');
+        const rules = qualityRulesForPick(qualityRules('episode', preferred, show), input.ignoreMinSize);
+        const triedList = loadTriedForEpisode(input.mazeId, input.season, input.episode);
+        const pool = filterResultsSkippingTried(res.results || [], triedList);
+        const triedSkipped = (res.results?.length || 0) - pool.length;
+        const best = pickAutoDownload(pool, preferred, 'episode', rules);
+        if (!best?.magnet) {
+          const summary = summarizeAutoRejects(pool, preferred, 'episode', rules, { triedSkipped });
+          throw new Error(res.error && !(res.results?.length) ? res.error : `No matching torrent found (${summary})`);
+        }
+        magnet = best.magnet;
+        candidates = toCandidates(filterQualityResults(pool, preferred, 'episode', rules));
       }
-      const show = getShows().find((item) => item.tmdbId === input.mazeId);
       let episodeTitle = '';
       for (const seasonObj of show?.seasons || []) {
         const found = (seasonObj.episodes || []).find((item) => item.seasonNumber === input.season && item.episodeNumber === input.episode);
@@ -4632,6 +4675,7 @@ function buildMcpApi() {
         episode: input.episode,
         episodeTitle,
         magnet,
+        candidates,
         ignoreMinSize: input.ignoreMinSize,
       });
       return { id: item.id, name: item.name, status: item.status };
@@ -4688,6 +4732,7 @@ function buildMcpApi() {
     },
     downloadMovie: async (input: { id: number; magnet?: string; ignoreMinSize?: boolean }) => {
       let magnet = input.magnet || '';
+      let candidates: TorrentCandidate[] | undefined;
       if (!magnet) {
         const settings = getSettings();
         const movie = getMovies().find((item) => item.tmdbId === input.id);
@@ -4697,12 +4742,22 @@ function buildMcpApi() {
           imdbId: movie.imdbId,
           releaseDate: movie.releaseDate,
         });
-        magnet = res.results?.[0]?.magnet || '';
-        if (!magnet) throw new Error(res.error || 'No torrents found');
+        const rules = qualityRulesForPick(qualityRules('movie', preferred), input.ignoreMinSize);
+        const triedList = loadTriedForMovie(input.id);
+        const pool = filterResultsSkippingTried(res.results || [], triedList);
+        const triedSkipped = (res.results?.length || 0) - pool.length;
+        const best = pickAutoDownload(pool, preferred, 'movie', rules);
+        if (!best?.magnet) {
+          const summary = summarizeAutoRejects(pool, preferred, 'movie', rules, { triedSkipped });
+          throw new Error(res.error && !(res.results?.length) ? res.error : `No matching torrent found (${summary})`);
+        }
+        magnet = best.magnet;
+        candidates = toCandidates(filterQualityResults(pool, preferred, 'movie', rules));
       }
       const item = await startPickedMovie({
         tmdbId: input.id,
         magnet,
+        candidates,
         ignoreMinSize: input.ignoreMinSize,
       });
       return { id: item.id, name: item.name, status: item.status };
