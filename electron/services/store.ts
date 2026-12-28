@@ -184,6 +184,7 @@ export function getSettings(): AppSettings {
   } else {
     merged.minSeeders = Math.min(500, Math.floor(merged.minSeeders));
   }
+  if (merged.updateChannel !== 'beta') merged.updateChannel = 'stable';
   return merged;
 }
 

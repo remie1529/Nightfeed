@@ -528,6 +528,9 @@ export default function SettingsView({ onOpenLog }: { onOpenLog?: () => void } =
   const checkUpdates = async () => {
     setUpdateBusy(true);
     try {
+      await window.torrentAPI.setSettings({
+        updateChannel: settings.updateChannel === 'beta' ? 'beta' : 'stable',
+      });
       const s = (await window.torrentAPI.checkForUpdates()) as UpdateStatus;
       setUpdateStatus(s);
     } catch (e) {
@@ -1727,6 +1730,25 @@ export default function SettingsView({ onOpenLog }: { onOpenLog?: () => void } =
       <div className="field">
         <label>App version</label>
         <div className="status-line">v{appVersion}</div>
+        <label style={{ marginTop: 12 }}>Release channel</label>
+        <select
+          value={settings.updateChannel === 'beta' ? 'beta' : 'stable'}
+          onChange={(e) =>
+            setLocal({
+              ...settings,
+              updateChannel: e.target.value === 'beta' ? 'beta' : 'stable',
+            })
+          }
+          style={{ maxWidth: 320 }}
+        >
+          <option value="stable">Stable (Electron)</option>
+          <option value="beta">Beta (Native Rust rewrite)</option>
+        </select>
+        <div className="hint">
+          {settings.updateChannel === 'beta'
+            ? 'Beta installs the native Rust version (v3.0.0-beta.x) when available. Your library and settings stay in the same folder so you can switch back to Stable anytime.'
+            : 'Stable installs regular Electron releases (v2.4.x). Switch to Beta to try the native Rust rewrite when published.'}
+        </div>
         <div className="row" style={{ marginTop: 8 }}>
           <button onClick={checkUpdates} disabled={updateBusy}>
             {updateBusy || updateStatus?.checking ? 'Checking…' : 'Check for updates'}

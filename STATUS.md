@@ -1,6 +1,12 @@
 # Nightfeed status
 
-**Current:** v2.4.49 — Pre-download min-size & resolution checks (before starting Download best / MCP auto-pick and at 0% on torrent metadata `ready`).
+**Current:** v2.4.50 (Stable Electron) + v3.0.0-beta.1 (Pure Rust Beta) — Release channel switch in Settings and complete native Rust rewrite sharing the exact Electron settings & library store.
+
+# Status v2.4.50 & v3.0.0-beta.1
+
+## Added
+- **Release channel** selector in Settings (`Stable (Electron)` ↔ `Beta (Native Rust rewrite)`) using GitHub `latest.yml` and `beta.yml`
+- Pure-Rust Nightfeed Beta (`nightfeed-rs/`, ~5.1 MB NSIS installer) with full Electron settings & library store compatibility (`%APPDATA%\Nightfeed\torrent-data.json`), `librqbit` BitTorrent engine, OpenVPN split-tunnel + kill switch, Live TV HDHomeRun + XMLTV + GPU ffmpeg streaming, Telegram Bot, Web Request Portal, FTP upload, MCP server, and Addons overview
 
 # Status v2.4.49
 

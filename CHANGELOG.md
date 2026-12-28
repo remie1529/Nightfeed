@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.50
+
+### Added
+- Added a **Release channel** selector (`Stable (Electron)` vs `Beta (Native Rust rewrite)`) in **Settings → Updates** so users can opt into the pure-Rust Nightfeed beta (`v3.0.0-beta.x`) via the built-in updater and switch back to Stable Electron anytime
+- Added the complete pure-Rust Nightfeed rewrite in `nightfeed-rs/` (`eframe`/`egui` native UI, `librqbit` BitTorrent engine with 0% pre-download size checks, OpenVPN split-tunnel + kill switch, HDHomeRun Live TV + XMLTV + ffmpeg GPU streaming, Telegram Bot, Web Request Portal, FTP upload, MCP server, and Addons) sharing `%APPDATA%\Nightfeed\torrent-data.json` losslessly with Electron
+
 ## 2.4.49
 
 ### Fixed

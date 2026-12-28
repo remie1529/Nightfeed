@@ -229,6 +229,8 @@ export interface AppSettings {
   liveTvFakeEpgMissing: boolean;
   liveTvFakeEpgMinutes: number;
   liveTvFakeEpgDays: number;
+  /** Update release channel: stable (Electron) or beta (native Rust rewrite). */
+  updateChannel?: 'stable' | 'beta';
 }
 
 export interface LiveTvChannel {
@@ -542,6 +544,7 @@ export interface UpdateStatus {
   error: string | null;
   /** 0–100 while the installer is downloading. */
   progress: number | null;
+  channel?: 'stable' | 'beta';
 }
 
 export interface MazeSearchItem {
@@ -674,4 +677,5 @@ export const DEFAULT_SETTINGS: AppSettings = {
   liveTvFakeEpgMissing: true,
   liveTvFakeEpgMinutes: 60,
   liveTvFakeEpgDays: 2,
+  updateChannel: 'stable',
 };

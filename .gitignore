@@ -14,3 +14,4 @@ docs/features-preview.html
 
 scripts/.cache/
 build/icon-source-landscape.png
+nightfeed-rs/target/

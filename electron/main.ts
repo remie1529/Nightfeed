@@ -2276,14 +2276,22 @@ const UPDATE_FEED = {
 };
 
 /** Configure electron-updater for public remie1529/Nightfeed Releases (no token). */
-function configureUpdaterFeed(): void {
+function configureUpdaterFeed(): 'stable' | 'beta' {
   try {
     delete process.env.GH_TOKEN;
   } catch {
     // ignore
   }
-  autoUpdater.setFeedURL({ ...UPDATE_FEED });
+  const channel: 'stable' | 'beta' = getSettings().updateChannel === 'beta' ? 'beta' : 'stable';
+  autoUpdater.allowPrerelease = channel === 'beta';
+  autoUpdater.channel = channel === 'beta' ? 'beta' : 'latest';
+  autoUpdater.setFeedURL({
+    ...UPDATE_FEED,
+    channel: channel === 'beta' ? 'beta' : 'latest',
+  });
   autoUpdater.requestHeaders = undefined as any;
+  updateState.channel = channel;
+  return channel;
 }
 
 const TRANSIENT_UPDATE_NET_RE =
@@ -2352,12 +2360,18 @@ function setupAutoUpdater() {
   });
 
   autoUpdater.on('update-not-available', (info) => {
+    const channel = getSettings().updateChannel === 'beta' ? 'beta' : 'stable';
+    const ver = info.version || app.getVersion();
     updateState.checking = false;
     updateState.available = false;
     updateState.progress = null;
-    updateState.version = info.version || app.getVersion();
-    updateState.message = `Up to date (v${info.version || app.getVersion()})`;
-    activityLog.info('updater', `Up to date (v${info.version || app.getVersion()})`);
+    updateState.version = ver;
+    updateState.channel = channel;
+    updateState.message =
+      channel === 'beta' && !/-beta/i.test(ver)
+        ? `Up to date (v${ver}) — Beta channel enabled; Rust beta will appear once published`
+        : `Up to date (v${ver})`;
+    activityLog.info('updater', `Up to date (v${ver}, channel=${channel})`);
     pushUpdateStatus();
   });
 
@@ -3415,8 +3429,25 @@ function registerIpc() {
       const n = Number(incoming.liveTvFakeEpgDays);
       incoming.liveTvFakeEpgDays = Number.isFinite(n) ? Math.max(1, Math.min(7, Math.floor(n))) : 2;
     }
+    const prevChannel = getSettings().updateChannel === 'beta' ? 'beta' : 'stable';
+    if (incoming.updateChannel != null) {
+      incoming.updateChannel = incoming.updateChannel === 'beta' ? 'beta' : 'stable';
+    }
 
     const next = setSettings(incoming);
+    if (next.updateChannel !== prevChannel) {
+      updateState.available = false;
+      updateState.downloaded = false;
+      updateState.progress = null;
+      updateState.error = null;
+      updateState.channel = next.updateChannel;
+      updateState.message =
+        next.updateChannel === 'beta'
+          ? 'Beta channel (Rust) enabled — click Check for updates'
+          : 'Stable channel selected — click Check for updates';
+      configureUpdaterFeed();
+      pushUpdateStatus();
+    }
     activityLog.info('settings', 'Settings saved', {
       keys: summarizeSettingsKeys(incoming as Record<string, unknown>),
     });

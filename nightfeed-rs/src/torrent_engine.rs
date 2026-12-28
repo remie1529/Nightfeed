@@ -1,0 +1,712 @@
+use crate::search::{check_metadata_quality, extract_info_hash};
+use crate::store::{append_log, sanitize_name};
+use crate::types::{AppSettings, DownloadItem, Movie, QualityRules, Show, TorrentCandidate};
+use anyhow::Result;
+use librqbit::limits::LimitsConfig;
+use librqbit::{AddTorrent, AddTorrentOptions, AddTorrentResponse, ManagedTorrent, Session, SessionOptions};
+use std::collections::HashMap;
+use std::fs;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
+
+const VALID_VIDEO_EXTS: &[&str] = &["mkv", "mp4", "avi", "m4v", "wmv", "ts", "mov", "webm"];
+const BAD_EXTS: &[&str] = &["exe", "msi", "bat", "cmd", "scr", "com", "vbs", "ps1", "lnk"];
+
+#[derive(Debug, Clone)]
+pub enum DownloadTarget {
+    Episode {
+        show: Show,
+        season: i32,
+        episode: i32,
+        episode_title: String,
+        library_root: String,
+    },
+    Movie {
+        movie: Movie,
+        movie_root: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct StartDownloadRequest {
+    pub magnet: String,
+    pub target: DownloadTarget,
+    pub quality: QualityRules,
+    pub candidates: Vec<TorrentCandidate>,
+    pub tried_hashes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum EngineEvent {
+    Updated(Vec<DownloadItem>),
+    Completed {
+        item: DownloadItem,
+        dest_path: String,
+    },
+    Rejected {
+        item: DownloadItem,
+        reason: String,
+        candidates: Vec<TorrentCandidate>,
+        tried_hashes: Vec<String>,
+        target: DownloadTarget,
+        quality: QualityRules,
+    },
+}
+
+struct ActiveJob {
+    item: DownloadItem,
+    rqbit_id: Option<usize>,
+    handle: Option<Arc<ManagedTorrent>>,
+    target: DownloadTarget,
+    quality: QualityRules,
+    candidates: Vec<TorrentCandidate>,
+    work_dir: PathBuf,
+    selected_file_rel: Option<String>,
+}
+
+struct SessionState {
+    session: Option<Arc<Session>>,
+    bound_device: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct TorrentEngine {
+    rt: Handle,
+    jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
+    session_state: Arc<Mutex<SessionState>>,
+    ev_tx: mpsc::UnboundedSender<EngineEvent>,
+}
+
+fn is_valid_video(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| VALID_VIDEO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn is_bad_exec(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| BAD_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn is_sample(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("sample") || lower.contains("trailer")
+}
+
+fn build_dest_path(target: &DownloadTarget, ext: &str) -> PathBuf {
+    match target {
+        DownloadTarget::Episode {
+            show,
+            season,
+            episode,
+            episode_title,
+            library_root,
+        } => {
+            let show_dir = if let Some(ref lp) = show.library_path {
+                if !lp.trim().is_empty() {
+                    PathBuf::from(lp)
+                } else {
+                    PathBuf::from(library_root).join(sanitize_name(&show.name))
+                }
+            } else {
+                PathBuf::from(library_root).join(sanitize_name(&show.name))
+            };
+            let season_dir = show_dir.join(format!("Season {}", season));
+            let ep_clean = sanitize_name(episode_title);
+            let filename = if ep_clean.is_empty() || ep_clean == "Untitled" {
+                format!(
+                    "{} - S{:02}E{:02}.{}",
+                    sanitize_name(&show.name),
+                    season,
+                    episode,
+                    ext
+                )
+            } else {
+                format!(
+                    "{} - S{:02}E{:02} - {}.{}",
+                    sanitize_name(&show.name),
+                    season,
+                    episode,
+                    ep_clean,
+                    ext
+                )
+            };
+            season_dir.join(filename)
+        }
+        DownloadTarget::Movie { movie, movie_root } => {
+            let clean = sanitize_name(&movie.title);
+            let folder = match movie.release_year {
+                Some(y) if y > 1800 => format!("{} ({})", clean, y),
+                _ => clean,
+            };
+            PathBuf::from(movie_root)
+                .join(&folder)
+                .join(format!("{}.{}", folder, ext))
+        }
+    }
+}
+
+fn move_file_cross_device(src: &Path, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(src, dest).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dest)?;
+    let _ = fs::remove_file(src);
+    Ok(())
+}
+
+impl TorrentEngine {
+    pub fn new(rt: Handle, ev_tx: mpsc::UnboundedSender<EngineEvent>) -> Self {
+        let engine = Self {
+            rt: rt.clone(),
+            jobs: Arc::new(Mutex::new(HashMap::new())),
+            session_state: Arc::new(Mutex::new(SessionState {
+                session: None,
+                bound_device: None,
+            })),
+            ev_tx,
+        };
+        engine.start_stats_loop();
+        engine
+    }
+
+    fn emit_snapshot(&self) {
+        let list: Vec<DownloadItem> = self
+            .jobs
+            .lock()
+            .unwrap()
+            .values()
+            .map(|j| j.item.clone())
+            .collect();
+        let _ = self.ev_tx.send(EngineEvent::Updated(list));
+    }
+
+    async fn get_or_create_session(
+        &self,
+        settings: &AppSettings,
+        bind_device: Option<String>,
+    ) -> Result<Arc<Session>> {
+        {
+            let g = self.session_state.lock().unwrap();
+            if let Some(ref s) = g.session {
+                if g.bound_device == bind_device {
+                    return Ok(s.clone());
+                }
+            }
+        }
+
+        let base_dir = if !settings.process_folder.trim().is_empty() {
+            PathBuf::from(&settings.process_folder)
+        } else {
+            std::env::temp_dir().join("nightfeed-rs-downloads")
+        };
+        let _ = fs::create_dir_all(&base_dir);
+
+        let dl_bps = if settings.max_download_speed_kbps > 0 {
+            NonZeroU32::new((settings.max_download_speed_kbps.saturating_mul(1024)).min(u32::MAX as u64) as u32)
+        } else {
+            None
+        };
+        let ul_bps = if settings.max_upload_speed_kbps > 0 {
+            NonZeroU32::new((settings.max_upload_speed_kbps.saturating_mul(1024)).min(u32::MAX as u64) as u32)
+        } else {
+            None
+        };
+
+        let opts = SessionOptions {
+            bind_device_name: bind_device.clone(),
+            persistence: None,
+            ratelimits: LimitsConfig {
+                download_bps: dl_bps,
+                upload_bps: ul_bps,
+            },
+            ..Default::default()
+        };
+
+        let session = Session::new_with_opts(base_dir, opts).await?;
+        let mut g = self.session_state.lock().unwrap();
+        g.session = Some(session.clone());
+        g.bound_device = bind_device;
+        Ok(session)
+    }
+
+    pub fn list(&self) -> Vec<DownloadItem> {
+        self.jobs
+            .lock()
+            .unwrap()
+            .values()
+            .map(|j| j.item.clone())
+            .collect()
+    }
+
+    pub fn has_episode_activity(&self, show_id: i64, season: i32, episode: i32) -> bool {
+        self.jobs.lock().unwrap().values().any(|j| {
+            j.item.kind.as_deref() != Some("movie")
+                && j.item.show_id == show_id
+                && j.item.season_number == season
+                && j.item.episode_number == episode
+                && matches!(j.item.status.as_str(), "downloading" | "queued" | "paused" | "metadata")
+        })
+    }
+
+    pub fn has_movie_activity(&self, movie_id: i64) -> bool {
+        self.jobs.lock().unwrap().values().any(|j| {
+            j.item.kind.as_deref() == Some("movie")
+                && j.item.movie_id == Some(movie_id)
+                && matches!(j.item.status.as_str(), "downloading" | "queued" | "paused" | "metadata")
+        })
+    }
+
+    pub fn pause_all_for_kill_switch(&self) {
+        let handles: Vec<(String, Arc<ManagedTorrent>)> = {
+            let mut g = self.jobs.lock().unwrap();
+            let mut out = Vec::new();
+            for (id, job) in g.iter_mut() {
+                if job.item.status == "downloading" {
+                    job.item.status = "paused".into();
+                    job.item.error = Some("VPN kill switch".into());
+                    if let Some(ref h) = job.handle {
+                        out.push((id.clone(), h.clone()));
+                    }
+                }
+            }
+            out
+        };
+        if handles.is_empty() {
+            return;
+        }
+        self.emit_snapshot();
+        let session = self.session_state.lock().unwrap().session.clone();
+        if let Some(sess) = session {
+            self.rt.spawn(async move {
+                for (_, h) in handles {
+                    let _ = sess.pause(&h).await;
+                }
+            });
+        }
+    }
+
+    pub fn start_download(
+        &self,
+        req: StartDownloadRequest,
+        settings: AppSettings,
+        bind_device: Option<String>,
+    ) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (id, label, show_id, show_name, season, episode, ep_title, kind, movie_id) =
+            match &req.target {
+                DownloadTarget::Episode {
+                    show,
+                    season,
+                    episode,
+                    episode_title,
+                    ..
+                } => (
+                    format!("{}-S{}E{}-{}", show.tmdb_id, season, episode, now_ms),
+                    format!("{} S{:02}E{:02}", show.name, season, episode),
+                    show.tmdb_id,
+                    show.name.clone(),
+                    *season,
+                    *episode,
+                    episode_title.clone(),
+                    Some("episode".to_string()),
+                    None,
+                ),
+                DownloadTarget::Movie { movie, .. } => (
+                    format!("movie-{}-{}", movie.tmdb_id, now_ms),
+                    movie.title.clone(),
+                    movie.tmdb_id,
+                    movie.title.clone(),
+                    0,
+                    0,
+                    movie.release_year.map(|y| y.to_string()).unwrap_or_default(),
+                    Some("movie".to_string()),
+                    Some(movie.tmdb_id),
+                ),
+            };
+
+        let work_base = if !settings.process_folder.trim().is_empty() {
+            PathBuf::from(&settings.process_folder)
+        } else {
+            std::env::temp_dir().join("nightfeed-rs-downloads")
+        };
+        let work_dir = work_base.join(sanitize_name(&format!("nf-{}", id)));
+        let hash = extract_info_hash(&req.magnet);
+
+        let item = DownloadItem {
+            id: id.clone(),
+            info_hash: hash.clone(),
+            name: label,
+            show_id,
+            show_name,
+            season_number: season,
+            episode_number: episode,
+            episode_title: ep_title,
+            kind,
+            movie_id,
+            progress: 0.0,
+            download_speed: 0.0,
+            upload_speed: 0.0,
+            num_peers: 0,
+            num_seeders: 0,
+            status: "metadata".into(),
+            save_path: work_dir.to_string_lossy().to_string(),
+            magnet: req.magnet.clone(),
+            error: None,
+            tried_info_hashes: req.tried_hashes.clone(),
+            extra: Default::default(),
+        };
+
+        {
+            let mut g = self.jobs.lock().unwrap();
+            g.insert(
+                id.clone(),
+                ActiveJob {
+                    item: item.clone(),
+                    rqbit_id: None,
+                    handle: None,
+                    target: req.target.clone(),
+                    quality: req.quality.clone(),
+                    candidates: req.candidates.clone(),
+                    work_dir: work_dir.clone(),
+                    selected_file_rel: None,
+                },
+            );
+        }
+        self.emit_snapshot();
+
+        let engine = self.clone();
+        self.rt.spawn(async move {
+            let sess = match engine.get_or_create_session(&settings, bind_device).await {
+                Ok(s) => s,
+                Err(e) => {
+                    engine.mark_error(&id, format!("Session init failed: {}", e));
+                    return;
+                }
+            };
+
+            // Step 1: Fetch metadata ONLY (`list_only = true`) so we check .exe payloads AND minSizeMb at 0% downloaded!
+            let list_opts = AddTorrentOptions {
+                list_only: true,
+                ..Default::default()
+            };
+            let meta_res = tokio::time::timeout(
+                Duration::from_secs(35),
+                sess.add_torrent(AddTorrent::from_url(&req.magnet), Some(list_opts)),
+            )
+            .await;
+
+            let list_only = match meta_res {
+                Ok(Ok(AddTorrentResponse::ListOnly(lo))) => lo,
+                Ok(Ok(_)) => {
+                    engine.mark_error(&id, "Unexpected metadata response".into());
+                    return;
+                }
+                Ok(Err(e)) => {
+                    engine.reject_and_try_next(&id, format!("Metadata failed: {}", e));
+                    return;
+                }
+                Err(_) => {
+                    engine.reject_and_try_next(&id, "Timed out fetching torrent metadata".into());
+                    return;
+                }
+            };
+
+            let torrent_name = list_only
+                .info
+                .name()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| item.name.clone());
+
+            let mut files: Vec<(usize, String, u64)> = Vec::new();
+            for (idx, fd) in list_only.info.iter_file_details().enumerate() {
+                let rel = fd.filename.to_string();
+                files.push((idx, rel, fd.len));
+            }
+
+            let has_video = files.iter().any(|(_, n, _)| is_valid_video(n));
+            let has_bad = files.iter().any(|(_, n, _)| is_bad_exec(n));
+            if !has_video || (has_bad && files.iter().all(|(_, n, _)| !is_valid_video(n))) {
+                engine.reject_and_try_next(&id, "Rejected non-video / executable payload".into());
+                return;
+            }
+
+            // Pick the largest non-sample video file
+            let best = files
+                .iter()
+                .filter(|(_, n, _)| is_valid_video(n) && !is_sample(n))
+                .max_by_key(|(_, _, len)| *len)
+                .or_else(|| files.iter().filter(|(_, n, _)| is_valid_video(n)).max_by_key(|(_, _, len)| *len))
+                .cloned();
+
+            let Some((best_idx, best_rel, best_len)) = best else {
+                engine.reject_and_try_next(&id, "No playable video file found in torrent".into());
+                return;
+            };
+
+            // Enforce minSizeMb & minimum resolution at 0% BEFORE downloading a single byte!
+            if let Err(reason) = check_metadata_quality(&best_rel, best_len, &torrent_name, &req.quality) {
+                append_log("download", &format!("Pre-download reject at 0%: {} ({})", torrent_name, reason));
+                engine.reject_and_try_next(&id, reason);
+                return;
+            }
+
+            // Step 2: Start actual download selecting ONLY `best_idx`!
+            let _ = fs::create_dir_all(&work_dir);
+            let add_opts = AddTorrentOptions {
+                only_files: Some(vec![best_idx]),
+                overwrite: true,
+                output_folder: Some(work_dir.to_string_lossy().to_string()),
+                peer_limit: Some(settings.max_connections.clamp(10, 120) as usize),
+                ..Default::default()
+            };
+
+            match sess.add_torrent(AddTorrent::from_url(&req.magnet), Some(add_opts)).await {
+                Ok(AddTorrentResponse::Added(rq_id, handle))
+                | Ok(AddTorrentResponse::AlreadyManaged(rq_id, handle)) => {
+                    {
+                        let mut g = engine.jobs.lock().unwrap();
+                        if let Some(job) = g.get_mut(&id) {
+                            job.rqbit_id = Some(rq_id);
+                            job.handle = Some(handle);
+                            job.selected_file_rel = Some(best_rel);
+                            job.item.name = torrent_name;
+                            job.item.status = "downloading".into();
+                        }
+                    }
+                    engine.emit_snapshot();
+                }
+                Ok(AddTorrentResponse::ListOnly(_)) => {
+                    engine.mark_error(&id, "Torrent did not start".into());
+                }
+                Err(e) => {
+                    engine.reject_and_try_next(&id, format!("Download start failed: {}", e));
+                }
+            }
+        });
+    }
+
+    fn mark_error(&self, id: &str, err: String) {
+        {
+            let mut g = self.jobs.lock().unwrap();
+            if let Some(job) = g.get_mut(id) {
+                job.item.status = "error".into();
+                job.item.error = Some(err);
+            }
+        }
+        self.emit_snapshot();
+    }
+
+    fn reject_and_try_next(&self, id: &str, reason: String) {
+        let removed = self.jobs.lock().unwrap().remove(id);
+        self.emit_snapshot();
+        if let Some(job) = removed {
+            let mut tried = job.item.tried_info_hashes.clone();
+            if !job.item.info_hash.is_empty() && !tried.contains(&job.item.info_hash) {
+                tried.push(job.item.info_hash.clone());
+            }
+            let _ = fs::remove_dir_all(&job.work_dir);
+            let _ = self.ev_tx.send(EngineEvent::Rejected {
+                item: job.item,
+                reason,
+                candidates: job.candidates,
+                tried_hashes: tried,
+                target: job.target,
+                quality: job.quality,
+            });
+        }
+    }
+
+    pub fn pause(&self, id: &str) {
+        let handle = {
+            let mut g = self.jobs.lock().unwrap();
+            if let Some(job) = g.get_mut(id) {
+                job.item.status = "paused".into();
+                job.item.download_speed = 0.0;
+                job.handle.clone()
+            } else {
+                None
+            }
+        };
+        self.emit_snapshot();
+        if let (Some(sess), Some(h)) = (self.session_state.lock().unwrap().session.clone(), handle) {
+            self.rt.spawn(async move {
+                let _ = sess.pause(&h).await;
+            });
+        }
+    }
+
+    pub fn resume(&self, id: &str) {
+        let handle = {
+            let mut g = self.jobs.lock().unwrap();
+            if let Some(job) = g.get_mut(id) {
+                job.item.status = "downloading".into();
+                job.item.error = None;
+                job.handle.clone()
+            } else {
+                None
+            }
+        };
+        self.emit_snapshot();
+        if let (Some(sess), Some(h)) = (self.session_state.lock().unwrap().session.clone(), handle) {
+            self.rt.spawn(async move {
+                let _ = sess.unpause(&h).await;
+            });
+        }
+    }
+
+    pub fn cancel(&self, id: &str) {
+        let removed = self.jobs.lock().unwrap().remove(id);
+        self.emit_snapshot();
+        if let Some(job) = removed {
+            let sess = self.session_state.lock().unwrap().session.clone();
+            let rq_id = job.rqbit_id;
+            let work_dir = job.work_dir;
+            self.rt.spawn(async move {
+                if let (Some(s), Some(rid)) = (sess, rq_id) {
+                    let _ = s.delete(librqbit::api::TorrentIdOrHash::Id(rid), true).await;
+                }
+                let _ = fs::remove_dir_all(&work_dir);
+            });
+        }
+    }
+
+    fn start_stats_loop(&self) {
+        let jobs = self.jobs.clone();
+        let session_state = self.session_state.clone();
+        let ev_tx = self.ev_tx.clone();
+        self.rt.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                let mut completed_ids: Vec<String> = Vec::new();
+                let mut changed = false;
+                {
+                    let mut g = jobs.lock().unwrap();
+                    for (id, job) in g.iter_mut() {
+                        if job.item.status != "downloading" {
+                            continue;
+                        }
+                        let Some(ref handle) = job.handle else {
+                            continue;
+                        };
+                        let st = handle.stats();
+                        let total = st.total_bytes.max(1) as f64;
+                        let prog = (st.progress_bytes as f64 / total).clamp(0.0, 1.0);
+                        let dl_bps = st
+                            .live
+                            .as_ref()
+                            .map(|l| l.download_speed.mbps * 125_000.0)
+                            .unwrap_or(0.0);
+                        let ul_bps = st
+                            .live
+                            .as_ref()
+                            .map(|l| l.upload_speed.mbps * 125_000.0)
+                            .unwrap_or(0.0);
+                        let peers = st
+                            .live
+                            .as_ref()
+                            .map(|l| l.snapshot.peer_stats.live as i32)
+                            .unwrap_or(0);
+                        job.item.progress = prog;
+                        job.item.download_speed = dl_bps;
+                        job.item.upload_speed = ul_bps;
+                        job.item.num_peers = peers;
+                        changed = true;
+                        if st.finished {
+                            completed_ids.push(id.clone());
+                        }
+                    }
+                }
+
+                for id in completed_ids {
+                    let job = jobs.lock().unwrap().remove(&id);
+                    let Some(mut job) = job else {
+                        continue;
+                    };
+                    let sess_opt = session_state.lock().unwrap().session.clone();
+                    if let (Some(sess), Some(rid)) = (sess_opt, job.rqbit_id) {
+                        let _ = sess.delete(librqbit::api::TorrentIdOrHash::Id(rid), false).await;
+                    }
+                    // Locate downloaded video file inside work_dir
+                    let src = job
+                        .selected_file_rel
+                        .as_ref()
+                        .map(|rel| job.work_dir.join(rel))
+                        .filter(|p| p.is_file())
+                        .or_else(|| find_largest_video_in(&job.work_dir));
+
+                    if let Some(src_path) = src {
+                        let ext = src_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("mkv");
+                        let dest = build_dest_path(&job.target, ext);
+                        if let Err(e) = move_file_cross_device(&src_path, &dest) {
+                            append_log("download", &format!("Move failed: {}", e));
+                        } else {
+                            let _ = fs::remove_dir_all(&job.work_dir);
+                            job.item.status = "done".into();
+                            job.item.progress = 1.0;
+                            job.item.download_speed = 0.0;
+                            job.item.save_path = dest.to_string_lossy().to_string();
+                            append_log("download", &format!("Completed: {}", dest.display()));
+                            let _ = ev_tx.send(EngineEvent::Completed {
+                                item: job.item,
+                                dest_path: dest.to_string_lossy().to_string(),
+                            });
+                        }
+                    }
+                    changed = true;
+                }
+
+                if changed {
+                    let list: Vec<DownloadItem> = jobs
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .map(|j| j.item.clone())
+                        .collect();
+                    let _ = ev_tx.send(EngineEvent::Updated(list));
+                }
+            }
+        });
+    }
+}
+
+fn find_largest_video_in(dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<(u64, PathBuf)> = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if is_valid_video(name) {
+                        let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                        if best.as_ref().map(|b| sz > b.0).unwrap_or(true) {
+                            best = Some((sz, p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}

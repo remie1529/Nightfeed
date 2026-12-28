@@ -1,0 +1,562 @@
+use crate::store::{app_data_dir, append_log};
+use crate::types::{AppSettings, VpnConnectionState, VpnStatus};
+use anyhow::{anyhow, Result};
+use regex::Regex;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::runtime::Handle;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+const COMMON_OPENVPN_PATHS: &[&str] = &[
+    r"C:\Program Files\OpenVPN\bin\openvpn.exe",
+    r"C:\Program Files (x86)\OpenVPN\bin\openvpn.exe",
+];
+
+pub fn vpn_dir() -> PathBuf {
+    app_data_dir().join("vpn")
+}
+
+pub fn stored_config_path() -> PathBuf {
+    vpn_dir().join("client.ovpn")
+}
+
+pub fn auth_file_path() -> PathBuf {
+    vpn_dir().join("auth-user-pass.txt")
+}
+
+pub fn ovpn_log_path() -> PathBuf {
+    vpn_dir().join("ovpn.log")
+}
+
+pub fn detect_openvpn() -> Option<String> {
+    let mut cmd = Command::new("where");
+    cmd.arg("openvpn");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                let p = line.trim();
+                if p.to_ascii_lowercase().ends_with("openvpn.exe")
+                    && !p.to_ascii_lowercase().contains("openvpnconnect")
+                    && Path::new(p).exists()
+                {
+                    return Some(p.to_string());
+                }
+            }
+        }
+    }
+    for &p in COMMON_OPENVPN_PATHS {
+        if Path::new(p).exists() {
+            return Some(p.to_string());
+        }
+    }
+    None
+}
+
+pub fn import_ovpn_config(src: &Path) -> Result<(String, String)> {
+    fs::create_dir_all(vpn_dir())?;
+    let dest = stored_config_path();
+    fs::copy(src, &dest)?;
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("client.ovpn")
+        .to_string();
+    Ok((dest.to_string_lossy().to_string(), name))
+}
+
+fn resolve_config_path(settings: &AppSettings) -> Option<PathBuf> {
+    if !settings.vpn_config_path.trim().is_empty() {
+        let p = PathBuf::from(&settings.vpn_config_path);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let stored = stored_config_path();
+    if stored.exists() {
+        return Some(stored);
+    }
+    None
+}
+
+fn is_usable_vpn_ip(ip: &str) -> bool {
+    if ip.is_empty() || ip == "0.0.0.0" || ip.starts_with("127.") {
+        return false;
+    }
+    let parts: Vec<&str> = ip.split('.').collect();
+    if parts.len() != 4 {
+        return false;
+    }
+    let last = parts[3].parse::<u8>().unwrap_or(0);
+    last != 0 && last != 255
+}
+
+fn parse_ip_from_log(text: &str) -> Option<String> {
+    static PATS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let pats = PATS.get_or_init(|| {
+        [
+            r"(?i)CONNECTED,SUCCESS,(\d{1,3}(?:\.\d{1,3}){3})",
+            r"(?i)ASSIGN_IP,,(\d{1,3}(?:\.\d{1,3}){3})",
+            r"(?i)DHCP IP/netmask of\s+(\d{1,3}(?:\.\d{1,3}){3})",
+            r"(?i)ifconfig\s+(\d{1,3}(?:\.\d{1,3}){3})\s+",
+            r"(?i)net_addr_v4_add:\s*(\d{1,3}(?:\.\d{1,3}){3})/",
+            r"(?i)local\s+IPv4:\s*(\d{1,3}(?:\.\d{1,3}){3})",
+        ]
+        .into_iter()
+        .map(|p| Regex::new(p).unwrap())
+        .collect()
+    });
+    for re in pats {
+        if let Some(cap) = re.captures_iter(text).last() {
+            let ip = cap[1].to_string();
+            if is_usable_vpn_ip(&ip) {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+fn log_indicates_connected(text: &str) -> bool {
+    text.contains("Initialization Sequence Completed")
+        || text.contains("CONNECTED,SUCCESS,")
+}
+
+/// Resolve Windows interface index + friendly adapter name (for `librqbit` `bind_device_name`)
+/// given the assigned VPN IPv4 address.
+fn windows_adapter_for_ip(ip: &str) -> (Option<u32>, Option<String>) {
+    let safe_ip = ip.replace('\'', "");
+    let script = format!(
+        "$a = Get-NetIPAddress -AddressFamily IPv4 -IPAddress '{}' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($a) {{ Write-Output \"$($a.InterfaceIndex)|$($a.InterfaceAlias)\" }}",
+        safe_ip
+    );
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-Command", &script]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if let Ok(out) = cmd.output() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if let Some((idx_s, alias)) = s.split_once('|') {
+            let idx = idx_s.trim().parse::<u32>().ok().filter(|&n| n > 0);
+            let name = if alias.trim().is_empty() {
+                None
+            } else {
+                Some(alias.trim().to_string())
+            };
+            return (idx, name);
+        }
+    }
+    (None, None)
+}
+
+fn encode_utf16le_z(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((s.len() + 1) * 2);
+    for u in s.encode_utf16() {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn start_via_interactive_service(cwd: &str, options: &str) -> Result<u32> {
+    let mut sc = Command::new("sc.exe");
+    sc.args(["start", "OpenVPNServiceInteractive"]);
+    #[cfg(windows)]
+    sc.creation_flags(CREATE_NO_WINDOW);
+    let _ = sc.output();
+
+    let mut pipe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(r"\\.\pipe\openvpn\service")?;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&encode_utf16le_z(cwd));
+    payload.extend_from_slice(&encode_utf16le_z(options));
+    payload.extend_from_slice(&encode_utf16le_z(""));
+    pipe.write_all(&payload)?;
+    pipe.flush()?;
+
+    let mut buf = vec![0u8; 8192];
+    let n = pipe.read(&mut buf)?;
+    let u16s: Vec<u16> = buf[..n]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let reply = String::from_utf16_lossy(&u16s);
+    let lines: Vec<&str> = reply
+        .split(['\0', '\r', '\n'])
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if lines.len() >= 2 && (lines[0] == "0x00000000" || lines.join(" ").to_ascii_lowercase().contains("process id")) {
+        let hex_str = lines[1].trim_start_matches("0x").trim_start_matches("0X");
+        if let Ok(pid) = u32::from_str_radix(hex_str, 16) {
+            if pid > 0 {
+                return Ok(pid);
+            }
+        }
+    }
+    Err(anyhow!(
+        "OpenVPN Interactive Service: {}",
+        lines.join(" — ")
+    ))
+}
+
+fn start_elevated(exe: &str, args: &[String], work_dir: &Path) -> Result<u32> {
+    let pid_file = work_dir.join("rust-elevate.pid");
+    let arg_file = work_dir.join("rust-elevate-args.json");
+    let _ = fs::remove_file(&pid_file);
+    fs::write(&arg_file, serde_json::to_string(args)?)?;
+    let script = format!(
+        "$a = @(Get-Content -Raw -Encoding UTF8 '{}' | ConvertFrom-Json); $p = Start-Process -FilePath '{}' -ArgumentList $a -WorkingDirectory '{}' -Verb RunAs -WindowStyle Hidden -PassThru; if ($p) {{ Set-Content -Path '{}' -Value ([string]$p.Id) -Encoding ASCII }}",
+        arg_file.to_string_lossy().replace('\'', "''"),
+        exe.replace('\'', "''"),
+        work_dir.to_string_lossy().replace('\'', "''"),
+        pid_file.to_string_lossy().replace('\'', "''"),
+    );
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-Command", &script]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let _ = cmd.output();
+    if let Ok(raw) = fs::read_to_string(&pid_file) {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            if pid > 0 {
+                return Ok(pid);
+            }
+        }
+    }
+    Err(anyhow!(
+        "Could not start OpenVPN (UAC cancelled or Interactive Service unavailable)"
+    ))
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    let mut cmd = Command::new("tasklist");
+    cmd.args(["/FI", &format!("PID eq {}", pid), "/NH"]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if let Ok(out) = cmd.output() {
+        let s = String::from_utf8_lossy(&out.stdout);
+        return s.contains(&pid.to_string());
+    }
+    false
+}
+
+fn kill_pid(pid: u32) {
+    let mut cmd = Command::new("taskkill");
+    cmd.args(["/PID", &pid.to_string(), "/F"]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let _ = cmd.output();
+}
+
+#[derive(Clone)]
+pub struct VpnManager {
+    inner: Arc<Mutex<VpnInner>>,
+    rt: Handle,
+}
+
+struct VpnInner {
+    status: VpnStatus,
+    pid: Option<u32>,
+    generation: u64,
+}
+
+impl VpnManager {
+    pub fn new(rt: Handle, settings: &AppSettings) -> Self {
+        let ovpn = detect_openvpn();
+        let cfg = resolve_config_path(settings);
+        let mut st = VpnStatus {
+            enabled: settings.vpn_enabled,
+            state: VpnConnectionState::Disconnected,
+            message: "Disconnected".into(),
+            openvpn_found: ovpn.is_some(),
+            openvpn_path: ovpn,
+            config_path: cfg.as_ref().map(|p| p.to_string_lossy().to_string()),
+            config_name: if settings.vpn_config_name.is_empty() {
+                cfg.as_ref()
+                    .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+            } else {
+                Some(settings.vpn_config_name.clone())
+            },
+            bind_address: None,
+            bind_if_index: None,
+            bind_device_name: None,
+            require_for_torrents: settings.vpn_require_for_torrents,
+            kill_switch: settings.vpn_enabled && settings.vpn_require_for_torrents,
+            last_error: None,
+        };
+        if st.kill_switch {
+            st.message = "Kill switch active — connect VPN to allow torrents".into();
+        }
+        Self {
+            inner: Arc::new(Mutex::new(VpnInner {
+                status: st,
+                pid: None,
+                generation: 0,
+            })),
+            rt,
+        }
+    }
+
+    pub fn sync_settings(&self, settings: &AppSettings) {
+        let mut g = self.inner.lock().unwrap();
+        let cfg = resolve_config_path(settings);
+        g.status.enabled = settings.vpn_enabled;
+        g.status.require_for_torrents = settings.vpn_require_for_torrents;
+        g.status.config_path = cfg.as_ref().map(|p| p.to_string_lossy().to_string());
+        if !settings.vpn_config_name.is_empty() {
+            g.status.config_name = Some(settings.vpn_config_name.clone());
+        }
+        g.status.kill_switch = settings.vpn_enabled
+            && settings.vpn_require_for_torrents
+            && g.status.state != VpnConnectionState::Connected;
+    }
+
+    pub fn status(&self) -> VpnStatus {
+        self.inner.lock().unwrap().status.clone()
+    }
+
+    pub fn kill_switch_active(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.status.enabled
+            && g.status.require_for_torrents
+            && g.status.state != VpnConnectionState::Connected
+    }
+
+    pub fn connect(&self, settings: AppSettings) {
+        let inner = self.inner.clone();
+        self.rt.spawn(async move {
+            let gen = {
+                let mut g = inner.lock().unwrap();
+                if let Some(old_pid) = g.pid.take() {
+                    kill_pid(old_pid);
+                }
+                g.generation += 1;
+                g.status.state = VpnConnectionState::Connecting;
+                g.status.message = "Starting OpenVPN (split tunnel)…".into();
+                g.status.last_error = None;
+                g.status.bind_address = None;
+                g.status.bind_if_index = None;
+                g.status.bind_device_name = None;
+                g.status.kill_switch = settings.vpn_enabled && settings.vpn_require_for_torrents;
+                g.generation
+            };
+
+            let exe = match detect_openvpn() {
+                Some(p) => p,
+                None => {
+                    let mut g = inner.lock().unwrap();
+                    if g.generation == gen {
+                        g.status.state = VpnConnectionState::Error;
+                        g.status.openvpn_found = false;
+                        g.status.last_error = Some("openvpn.exe not found (install OpenVPN Community)".into());
+                        g.status.message = "OpenVPN not installed".into();
+                    }
+                    return;
+                }
+            };
+
+            let cfg_path = match resolve_config_path(&settings) {
+                Some(p) => p,
+                None => {
+                    let mut g = inner.lock().unwrap();
+                    if g.generation == gen {
+                        g.status.state = VpnConnectionState::Error;
+                        g.status.last_error = Some("No .ovpn profile imported".into());
+                        g.status.message = "Import an .ovpn profile in Settings".into();
+                    }
+                    return;
+                }
+            };
+
+            let dir = vpn_dir();
+            let _ = fs::create_dir_all(&dir);
+            let log_p = ovpn_log_path();
+            let _ = fs::write(&log_p, "");
+
+            let mut args: Vec<String> = vec![
+                "--config".into(),
+                cfg_path.to_string_lossy().to_string(),
+                "--route-nopull".into(),
+                "--log".into(),
+                log_p.to_string_lossy().to_string(),
+                "--verb".into(),
+                "3".into(),
+            ];
+            if !settings.vpn_username.trim().is_empty() && !settings.vpn_password.is_empty() {
+                let auth_p = auth_file_path();
+                let _ = fs::write(
+                    &auth_p,
+                    format!("{}\n{}\n", settings.vpn_username.trim(), settings.vpn_password),
+                );
+                args.push("--auth-user-pass".into());
+                args.push(auth_p.to_string_lossy().to_string());
+            }
+
+            let opt_line = args
+                .iter()
+                .map(|a| {
+                    if a.contains(' ') {
+                        format!("\"{}\"", a)
+                    } else {
+                        a.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cwd = dir.to_string_lossy().to_string();
+
+            let launch = tokio::task::spawn_blocking(move || {
+                start_via_interactive_service(&cwd, &opt_line)
+                    .or_else(|_| start_elevated(&exe, &args, &dir))
+            })
+            .await;
+
+            let pid = match launch {
+                Ok(Ok(pid)) => pid,
+                Ok(Err(e)) => {
+                    let mut g = inner.lock().unwrap();
+                    if g.generation == gen {
+                        g.status.state = VpnConnectionState::Error;
+                        g.status.last_error = Some(e.to_string());
+                        g.status.message = format!("VPN start failed: {}", e);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    let mut g = inner.lock().unwrap();
+                    if g.generation == gen {
+                        g.status.state = VpnConnectionState::Error;
+                        g.status.last_error = Some(e.to_string());
+                        g.status.message = "VPN start task failed".into();
+                    }
+                    return;
+                }
+            };
+
+            {
+                let mut g = inner.lock().unwrap();
+                if g.generation != gen {
+                    kill_pid(pid);
+                    return;
+                }
+                g.pid = Some(pid);
+            }
+            append_log("vpn", &format!("OpenVPN started (PID {})", pid));
+
+            // Poll ovpn.log for up to 45s until connected, then monitor liveness.
+            let started = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+                let (still_same, current_state) = {
+                    let g = inner.lock().unwrap();
+                    (g.generation == gen, g.status.state.clone())
+                };
+                if !still_same {
+                    return;
+                }
+                let log_txt = fs::read_to_string(&log_p).unwrap_or_default();
+                if log_txt.contains("AUTH_FAILED") {
+                    let mut g = inner.lock().unwrap();
+                    if g.generation == gen {
+                        g.status.state = VpnConnectionState::Error;
+                        g.status.last_error = Some("VPN authentication failed".into());
+                        g.status.message = "Authentication failed (check VPN username/password)".into();
+                        g.status.kill_switch = g.status.enabled && g.status.require_for_torrents;
+                    }
+                    return;
+                }
+
+                if current_state == VpnConnectionState::Connecting {
+                    if log_indicates_connected(&log_txt) {
+                        let ip = parse_ip_from_log(&log_txt);
+                        let (if_idx, dev_name) = if let Some(ref ip_str) = ip {
+                            let ip_clone = ip_str.clone();
+                            tokio::task::spawn_blocking(move || windows_adapter_for_ip(&ip_clone))
+                                .await
+                                .unwrap_or((None, None))
+                        } else {
+                            (None, None)
+                        };
+                        let mut g = inner.lock().unwrap();
+                        if g.generation == gen {
+                            g.status.state = VpnConnectionState::Connected;
+                            g.status.bind_address = ip.clone();
+                            g.status.bind_if_index = if_idx;
+                            g.status.bind_device_name = dev_name.clone();
+                            g.status.kill_switch = false;
+                            g.status.last_error = None;
+                            g.status.message = match (&ip, &dev_name) {
+                                (Some(a), Some(d)) => format!("Connected — {} ({})", a, d),
+                                (Some(a), None) => format!("Connected — {}", a),
+                                _ => "Connected".into(),
+                            };
+                            append_log("vpn", &g.status.message);
+                        }
+                    } else if started.elapsed().as_secs() > 45 {
+                        let mut g = inner.lock().unwrap();
+                        if g.generation == gen {
+                            g.status.state = VpnConnectionState::Error;
+                            g.status.last_error = Some("Timed out waiting for OpenVPN handshake".into());
+                            g.status.message = "Connection timed out — check ovpn.log".into();
+                        }
+                        return;
+                    }
+                } else if current_state == VpnConnectionState::Connected {
+                    let alive = tokio::task::spawn_blocking(move || is_pid_alive(pid))
+                        .await
+                        .unwrap_or(true);
+                    if !alive {
+                        let mut g = inner.lock().unwrap();
+                        if g.generation == gen {
+                            g.pid = None;
+                            g.status.state = VpnConnectionState::Disconnected;
+                            g.status.bind_address = None;
+                            g.status.bind_if_index = None;
+                            g.status.bind_device_name = None;
+                            g.status.kill_switch = g.status.enabled && g.status.require_for_torrents;
+                            g.status.message = if g.status.kill_switch {
+                                "VPN dropped — kill switch engaged".into()
+                            } else {
+                                "OpenVPN exited".into()
+                            };
+                        }
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                } else {
+                    return;
+                }
+            }
+        });
+    }
+
+    pub fn disconnect(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.generation += 1;
+        if let Some(pid) = g.pid.take() {
+            kill_pid(pid);
+        }
+        g.status.state = VpnConnectionState::Disconnected;
+        g.status.bind_address = None;
+        g.status.bind_if_index = None;
+        g.status.bind_device_name = None;
+        g.status.kill_switch = g.status.enabled && g.status.require_for_torrents;
+        g.status.message = if g.status.kill_switch {
+            "Disconnected (kill switch active)".into()
+        } else {
+            "Disconnected".into()
+        };
+    }
+}
