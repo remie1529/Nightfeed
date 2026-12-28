@@ -436,11 +436,10 @@ if ($hop) {
   }
 }
 Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 |
-  Where-Object { $_.InterfaceIndex -ne $if } |
   ForEach-Object {
     Set-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -WeakHostSend Disabled | Out-Null
   }
-Set-NetIPInterface -InterfaceIndex $if -AddressFamily IPv4 -WeakHostSend Enabled | Out-Null
+Set-NetIPInterface -InterfaceIndex $if -AddressFamily IPv4 -WeakHostSend Disabled | Out-Null
 "#;
         let _ = fs::write(&script_file, ps);
     }
@@ -490,7 +489,7 @@ fn split_task_uses_console() -> bool {
 fn split_tunnel_already_ok(if_idx: u32, expected_gw: Option<&str>) -> bool {
     let gw_filter = expected_gw.unwrap_or("").replace('\'', "");
     let out = hidden_ps(&format!(
-        "$if = {}; $gw = '{}'; $nic = Get-NetIPInterface -InterfaceIndex $if -AddressFamily IPv4 -ErrorAction SilentlyContinue; $defs = @(Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue); $persist = @(Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -PolicyStore PersistentStore -ErrorAction SilentlyContinue); $hijack = Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/1','128.0.0.0/1' -ErrorAction SilentlyContinue; $badLan = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {{ $_.InterfaceIndex -ne $if }} | ForEach-Object {{ Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue }} | Where-Object {{ $_.WeakHostSend -eq 'Enabled' }}; $gwOk = (-not $gw) -or ($defs.Count -eq 1 -and $defs[0].NextHop -eq $gw); if ($nic -and $nic.InterfaceMetric -ge 4000 -and $defs.Count -eq 1 -and $defs[0].RouteMetric -ge 4000 -and $gwOk -and $persist.Count -eq 0 -and -not $hijack -and -not $badLan) {{ 'OK' }}",
+        "$if = {}; $gw = '{}'; $nic = Get-NetIPInterface -InterfaceIndex $if -AddressFamily IPv4 -ErrorAction SilentlyContinue; $defs = @(Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue); $persist = @(Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -PolicyStore PersistentStore -ErrorAction SilentlyContinue); $hijack = Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/1','128.0.0.0/1' -ErrorAction SilentlyContinue; $badWeak = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object {{ Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue }} | Where-Object {{ $_.WeakHostSend -eq 'Enabled' }}; $gwOk = (-not $gw) -or ($defs.Count -eq 1 -and $defs[0].NextHop -eq $gw); if ($nic -and $nic.InterfaceMetric -ge 4000 -and $nic.WeakHostSend -eq 'Disabled' -and $defs.Count -eq 1 -and $defs[0].RouteMetric -ge 4000 -and $gwOk -and $persist.Count -eq 0 -and -not $hijack -and -not $badWeak) {{ 'OK' }}",
         if_idx, gw_filter
     ));
     matches!(out.as_deref(), Some("OK"))
