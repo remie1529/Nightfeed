@@ -295,13 +295,146 @@ pub fn launch_openvpn_installer(msi_path: &Path) -> Result<()> {
 pub fn import_ovpn_config(src: &Path) -> Result<(String, String)> {
     fs::create_dir_all(vpn_dir())?;
     let dest = stored_config_path();
-    fs::copy(src, &dest)?;
+    let raw = fs::read_to_string(src)?;
+    let sanitized = sanitize_ovpn_for_split_tunnel(&raw);
+    fs::write(&dest, sanitized)?;
     let name = src
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("client.ovpn")
         .to_string();
     Ok((dest.to_string_lossy().to_string(), name))
+}
+
+fn sanitize_ovpn_for_split_tunnel(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+                return line.to_string();
+            }
+            let lower = t.to_ascii_lowercase();
+            let strip = lower.starts_with("redirect-gateway")
+                || lower.starts_with("redirect-private")
+                || lower.starts_with("block-outside-dns")
+                || lower.starts_with("route 0.0.0.0")
+                || lower.starts_with("route 128.0.0.0")
+                || lower.starts_with("route-ipv6 ::/0")
+                || lower.starts_with("dhcp-option dns")
+                || lower.starts_with("dhcp-option domain");
+            if strip {
+                format!("# nightfeed-split {}", line)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn parse_gateway_from_log(text: &str) -> Option<String> {
+    static GW_PATS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let pats = GW_PATS.get_or_init(|| {
+        [
+            r"(?i)route-gateway\s+(\d{1,3}(?:\.\d{1,3}){3})",
+            r"(?i)PUSH_REPLY.*route-gateway\s+(\d{1,3}(?:\.\d{1,3}){3})",
+            r"(?i)ifconfig\s+\d{1,3}(?:\.\d{1,3}){3}\s+(\d{1,3}(?:\.\d{1,3}){3})",
+        ]
+        .into_iter()
+        .map(|p| Regex::new(p).unwrap())
+        .collect()
+    });
+    for re in pats {
+        if let Some(cap) = re.captures_iter(text).last() {
+            let gw = cap[1].to_string();
+            if !gw.starts_with("127.") && gw != "0.0.0.0" {
+                return Some(gw);
+            }
+        }
+    }
+    None
+}
+
+/// Apply the exact Windows split-tunnel routing used by Nightfeed Electron:
+/// keeps TAP at high metric (so Plex/Live TV/browsing stay on LAN), adds a high-metric
+/// 0.0.0.0/0 route on TAP so VPN-bound torrent sockets can reach seeders, and disables
+/// WeakHostSend on LAN NICs. Reuses the `NightfeedSplitTunnel` scheduled task if present
+/// (no UAC prompt when already installed by Electron).
+fn apply_windows_split_tunnel(vpn_ip: &str, gateway: Option<&str>) {
+    if vpn_ip.trim().is_empty() {
+        return;
+    }
+    let dir = vpn_dir();
+    let _ = fs::create_dir_all(&dir);
+    let ip_file = dir.join("split-ip.txt");
+    let script_file = dir.join("split-tunnel.ps1");
+    let _ = fs::write(&ip_file, format!("{}\n{}\n", vpn_ip.trim(), gateway.unwrap_or("").trim()));
+    if !script_file.exists() {
+        let ps = r#"$ErrorActionPreference = 'SilentlyContinue'
+$dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$req = Join-Path $dir 'split-ip.txt'
+if (-not (Test-Path $req)) { exit 0 }
+$lines = @(Get-Content -Path $req -Encoding UTF8)
+$ip = ([string]$lines[0]).Trim()
+$gw = ''
+if ($lines.Count -gt 1) { $gw = ([string]$lines[1]).Trim() }
+if (-not $ip) { exit 0 }
+$addr = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -eq $ip } | Select-Object -First 1
+if (-not $addr) { exit 0 }
+$if = $addr.InterfaceIndex
+Set-NetIPInterface -InterfaceIndex $if -AddressFamily IPv4 -InterfaceMetric 4500 | Out-Null
+foreach ($pfx in @('0.0.0.0/1','128.0.0.0/1','::/1','8000::/1')) {
+  Get-NetRoute -InterfaceIndex $if -DestinationPrefix $pfx | Remove-NetRoute -Confirm:$false
+}
+$def = Get-NetRoute -InterfaceIndex $if -DestinationPrefix '0.0.0.0/0' | Select-Object -First 1
+if ($def) {
+  Set-NetRoute -InterfaceIndex $if -DestinationPrefix '0.0.0.0/0' -RouteMetric 5000 | Out-Null
+} else {
+  $hop = $gw
+  if (-not $hop -or $hop -eq '0.0.0.0') {
+    $hop = (Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 |
+      Where-Object { $_.NextHop -ne '0.0.0.0' -and $_.DestinationPrefix -notmatch '^224\.' } |
+      Select-Object -First 1).NextHop
+  }
+  if ($hop) {
+    New-NetRoute -InterfaceIndex $if -DestinationPrefix '0.0.0.0/0' -NextHop $hop -RouteMetric 5000 | Out-Null
+  }
+}
+Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 |
+  Where-Object { $_.InterfaceIndex -ne $if } |
+  ForEach-Object {
+    Set-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -WeakHostSend Disabled | Out-Null
+  }
+Set-NetIPInterface -InterfaceIndex $if -AddressFamily IPv4 -WeakHostSend Enabled | Out-Null
+"#;
+        let _ = fs::write(&script_file, ps);
+    }
+
+    // Try running directly first (succeeds immediately if elevated)
+    let mut direct = Command::new("powershell.exe");
+    direct.args([
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        &script_file.to_string_lossy(),
+    ]);
+    #[cfg(windows)]
+    direct.creation_flags(CREATE_NO_WINDOW);
+    let _ = direct.output();
+
+    // Trigger pre-registered NightfeedSplitTunnel scheduled task (elevated, zero UAC prompt!)
+    let mut q = Command::new("schtasks");
+    q.args(["/Query", "/TN", "NightfeedSplitTunnel"]);
+    #[cfg(windows)]
+    q.creation_flags(CREATE_NO_WINDOW);
+    if matches!(q.output(), Ok(o) if o.status.success()) {
+        let mut run = Command::new("schtasks");
+        run.args(["/Run", "/TN", "NightfeedSplitTunnel"]);
+        #[cfg(windows)]
+        run.creation_flags(CREATE_NO_WINDOW);
+        let _ = run.output();
+    }
 }
 
 fn resolve_config_path(settings: &AppSettings) -> Option<PathBuf> {
@@ -614,15 +747,58 @@ impl VpnManager {
 
             let dir = vpn_dir();
             let _ = fs::create_dir_all(&dir);
+            if cfg_path == stored_config_path() {
+                if let Ok(raw) = fs::read_to_string(&cfg_path) {
+                    let sanitized = sanitize_ovpn_for_split_tunnel(&raw);
+                    if sanitized != raw {
+                        let _ = fs::write(&cfg_path, sanitized);
+                    }
+                }
+            }
             let log_p = ovpn_log_path();
             let _ = fs::write(&log_p, "");
 
+            // Match Electron's proven split-tunnel flags: ignore full-tunnel redirect/DNS,
+            // keep route-gateway & install a high-metric default route on TAP so VPN-bound
+            // torrent sockets reach peers while LAN stays the system default (Plex/Live TV).
             let mut args: Vec<String> = vec![
                 "--config".into(),
                 cfg_path.to_string_lossy().to_string(),
-                "--route-nopull".into(),
                 "--log".into(),
                 log_p.to_string_lossy().to_string(),
+                "--route-metric".into(),
+                "999".into(),
+                "--route-delay".into(),
+                "2".into(),
+                "--pull-filter".into(),
+                "ignore".into(),
+                "redirect-gateway".into(),
+                "--pull-filter".into(),
+                "ignore".into(),
+                "redirect-gateway-ipv6".into(),
+                "--pull-filter".into(),
+                "ignore".into(),
+                "route 0.0.0.0".into(),
+                "--pull-filter".into(),
+                "ignore".into(),
+                "route 128.0.0.0".into(),
+                "--pull-filter".into(),
+                "ignore".into(),
+                "route-ipv6".into(),
+                "--pull-filter".into(),
+                "ignore".into(),
+                "block-outside-dns".into(),
+                "--pull-filter".into(),
+                "ignore".into(),
+                "dhcp-option DNS".into(),
+                "--pull-filter".into(),
+                "ignore".into(),
+                "dhcp-option DNS6".into(),
+                "--route".into(),
+                "0.0.0.0".into(),
+                "0.0.0.0".into(),
+                "vpn_gateway".into(),
+                "999".into(),
                 "--verb".into(),
                 "3".into(),
             ];
@@ -713,11 +889,16 @@ impl VpnManager {
                 if current_state == VpnConnectionState::Connecting {
                     if log_indicates_connected(&log_txt) {
                         let ip = parse_ip_from_log(&log_txt);
+                        let gw = parse_gateway_from_log(&log_txt);
                         let (if_idx, dev_name) = if let Some(ref ip_str) = ip {
                             let ip_clone = ip_str.clone();
-                            tokio::task::spawn_blocking(move || windows_adapter_for_ip(&ip_clone))
-                                .await
-                                .unwrap_or((None, None))
+                            let gw_clone = gw.clone();
+                            tokio::task::spawn_blocking(move || {
+                                apply_windows_split_tunnel(&ip_clone, gw_clone.as_deref());
+                                windows_adapter_for_ip(&ip_clone)
+                            })
+                            .await
+                            .unwrap_or((None, None))
                         } else {
                             (None, None)
                         };

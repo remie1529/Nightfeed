@@ -1,6 +1,6 @@
 [package]
 name = "nightfeed-rs"
-version = "3.0.0-beta.5"
+version = "3.0.0-beta.6"
 edition = "2021"
 license = "MIT"
 description = "Nightfeed — Native Rust desktop TV show & movie manager (Beta)"
@@ -45,3 +45,6 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+[patch.crates-io]
+librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }

@@ -484,7 +484,8 @@ impl NightfeedApp {
         if !self.ensure_vpn_allows_torrents() {
             return;
         }
-        let bind_dev = self.vpn.status().bind_device_name;
+        let vpn_st = self.vpn.status();
+        let bind_dev = vpn_st.bind_address.or(vpn_st.bind_device_name);
         self.engine
             .start_download(req, self.data.settings.clone(), bind_dev);
     }

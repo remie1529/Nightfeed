@@ -225,8 +225,11 @@ impl TorrentEngine {
             None
         };
 
+        let vpn_bound = bind_device.is_some();
         let opts = SessionOptions {
             bind_device_name: bind_device.clone(),
+            ipv4_only: vpn_bound,
+            disable_local_service_discovery: vpn_bound,
             persistence: None,
             ratelimits: LimitsConfig {
                 download_bps: dl_bps,
@@ -236,6 +239,14 @@ impl TorrentEngine {
         };
 
         let session = Session::new_with_opts(base_dir, opts).await?;
+        append_log(
+            "download",
+            &format!(
+                "librqbit session ready (bind={}, ipv4_only={})",
+                bind_device.as_deref().unwrap_or("default"),
+                vpn_bound
+            ),
+        );
         let mut g = self.session_state.lock().unwrap();
         g.session = Some(session.clone());
         g.bound_device = bind_device;
@@ -709,4 +720,28 @@ fn find_largest_video_in(dir: &Path) -> Option<PathBuf> {
         }
     }
     best.map(|(_, p)| p)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn librqbit_session_binds_windows_device_by_ipv4() {
+        let tmp = std::env::temp_dir().join("nightfeed-rs-bind-test");
+        let _ = fs::create_dir_all(&tmp);
+        let opts = SessionOptions {
+            bind_device_name: Some("127.0.0.1".into()),
+            ipv4_only: true,
+            dht: None,
+            disable_local_service_discovery: true,
+            persistence: None,
+            ..Default::default()
+        };
+        let sess = Session::new_with_opts(tmp.clone(), opts)
+            .await
+            .expect("Windows BindDevice should bind 127.0.0.1 with IP_UNICAST_IF");
+        sess.stop().await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
