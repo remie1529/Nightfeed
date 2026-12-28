@@ -1,9 +1,9 @@
 [package]
 name = "nightfeed-rs"
-version = "3.0.0-beta.6"
+version = "3.0.0-beta.7"
 edition = "2021"
 license = "MIT"
-description = "Nightfeed — Native Rust desktop TV show & movie manager (Beta)"
+description = "Nightfeed ??? Native Rust desktop TV show & movie manager (Beta)"
 
 [[bin]]
 name = "Nightfeed"
@@ -24,6 +24,7 @@ hex = "0.4"
 hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
+librqbit-dualstack-sockets = "0.7"
 open = "5"
 rand = "0.8"
 regex = "1"

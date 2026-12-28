@@ -71,6 +71,81 @@ struct ActiveJob {
 struct SessionState {
     session: Option<Arc<Session>>,
     bound_device: Option<String>,
+    /// Result of the last VPN egress probe (Ok(public_ip) / Err(reason)).
+    egress: Option<std::result::Result<String, String>>,
+}
+
+/// Same extra public trackers Nightfeed Electron appends to every magnet (minus wss://,
+/// which librqbit does not speak). Greatly improves peer discovery when DHT is slow over VPN.
+const DEFAULT_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.moeking.me:6969/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker1.bt.moack.co.kr:80/announce",
+    "udp://tracker.theoks.net:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+];
+
+fn default_trackers() -> std::collections::HashSet<reqwest::Url> {
+    DEFAULT_TRACKERS
+        .iter()
+        .filter_map(|t| reqwest::Url::parse(t).ok())
+        .collect()
+}
+
+/// Opens a TCP connection exactly the way librqbit's peer sockets do (Windows
+/// `IP_UNICAST_IF` + local VPN IP bind) and asks api.ipify.org for the public IP.
+/// Proves whether torrent traffic can actually leave through the VPN adapter.
+pub async fn probe_bound_egress(bind: &str) -> std::result::Result<String, String> {
+    use librqbit_dualstack_sockets::{tcp_connect, BindDevice, ConnectOpts};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let bd = BindDevice::new_from_name(bind).map_err(|e| format!("adapter lookup failed: {e}"))?;
+    let addr = tokio::net::lookup_host("api.ipify.org:80")
+        .await
+        .map_err(|e| format!("DNS failed: {e}"))?
+        .find(|a| a.is_ipv4())
+        .ok_or_else(|| "DNS returned no IPv4 for api.ipify.org".to_string())?;
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(10),
+        tcp_connect(
+            addr,
+            ConnectOpts {
+                source_port: None,
+                bind_device: Some(&bd),
+            },
+        ),
+    )
+    .await
+    .map_err(|_| "TCP connect through VPN adapter timed out (no route on VPN adapter?)".to_string())?
+    .map_err(|e| {
+        let src = std::error::Error::source(&e)
+            .map(|s| format!(": {s}"))
+            .unwrap_or_default();
+        format!("TCP connect through VPN adapter failed: {e}{src}")
+    })?;
+    let local = stream.local_addr().map(|a| a.to_string()).unwrap_or_default();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: api.ipify.org\r\nUser-Agent: Nightfeed\r\nConnection: close\r\n\r\n")
+        .await
+        .map_err(|e| format!("write failed: {e}"))?;
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
+        .await
+        .map_err(|_| "HTTP response timed out".to_string())?
+        .map_err(|e| format!("read failed: {e}"))?;
+    let text = String::from_utf8_lossy(&buf);
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string();
+    if body.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err(format!("unexpected response from api.ipify.org (local {local})"));
+    }
+    Ok(format!("{body} (local {local})"))
 }
 
 #[derive(Clone)]
@@ -175,6 +250,7 @@ impl TorrentEngine {
             session_state: Arc::new(Mutex::new(SessionState {
                 session: None,
                 bound_device: None,
+                egress: None,
             })),
             ev_tx,
         };
@@ -230,6 +306,7 @@ impl TorrentEngine {
             bind_device_name: bind_device.clone(),
             ipv4_only: vpn_bound,
             disable_local_service_discovery: vpn_bound,
+            trackers: default_trackers(),
             persistence: None,
             ratelimits: LimitsConfig {
                 download_bps: dl_bps,
@@ -247,9 +324,32 @@ impl TorrentEngine {
                 vpn_bound
             ),
         );
-        let mut g = self.session_state.lock().unwrap();
-        g.session = Some(session.clone());
-        g.bound_device = bind_device;
+        {
+            let mut g = self.session_state.lock().unwrap();
+            g.session = Some(session.clone());
+            g.bound_device = bind_device.clone();
+            g.egress = None;
+        }
+        if let Some(bind) = bind_device {
+            let state = self.session_state.clone();
+            self.rt.spawn(async move {
+                let res = probe_bound_egress(&bind).await;
+                match &res {
+                    Ok(ip) => append_log(
+                        "download",
+                        &format!("VPN torrent egress OK via {bind}: public IP {ip}"),
+                    ),
+                    Err(e) => append_log(
+                        "download",
+                        &format!("VPN torrent egress FAILED via {bind}: {e}"),
+                    ),
+                }
+                let mut g = state.lock().unwrap();
+                if g.bound_device.as_deref() == Some(bind.as_str()) {
+                    g.egress = Some(res);
+                }
+            });
+        }
         Ok(session)
     }
 
@@ -408,13 +508,37 @@ impl TorrentEngine {
                 }
             };
 
+            // When VPN-bound, wait briefly for the egress probe: if the VPN adapter can't reach
+            // the internet every candidate would just time out, so fail fast with the reason.
+            if engine.session_state.lock().unwrap().bound_device.is_some() {
+                for _ in 0..30 {
+                    let eg = engine.session_state.lock().unwrap().egress.clone();
+                    match eg {
+                        Some(Err(e)) => {
+                            engine.mark_error(
+                                &id,
+                                format!("VPN can't reach the internet for torrents: {e}. Reconnect the VPN (approve the UAC prompt if shown)."),
+                            );
+                            // Allow a fresh probe/session on the next attempt.
+                            let mut g = engine.session_state.lock().unwrap();
+                            g.session = None;
+                            g.bound_device = None;
+                            g.egress = None;
+                            return;
+                        }
+                        Some(Ok(_)) => break,
+                        None => tokio::time::sleep(Duration::from_millis(500)).await,
+                    }
+                }
+            }
+
             // Step 1: Fetch metadata ONLY (`list_only = true`) so we check .exe payloads AND minSizeMb at 0% downloaded!
             let list_opts = AddTorrentOptions {
                 list_only: true,
                 ..Default::default()
             };
             let meta_res = tokio::time::timeout(
-                Duration::from_secs(35),
+                Duration::from_secs(90),
                 sess.add_torrent(AddTorrent::from_url(&req.magnet), Some(list_opts)),
             )
             .await;
@@ -430,7 +554,13 @@ impl TorrentEngine {
                     return;
                 }
                 Err(_) => {
-                    engine.reject_and_try_next(&id, "Timed out fetching torrent metadata".into());
+                    let egress = engine.session_state.lock().unwrap().egress.clone();
+                    let reason = match egress {
+                        Some(Err(e)) => format!("Timed out fetching torrent metadata — VPN egress failed: {e}"),
+                        _ => "Timed out fetching torrent metadata (no peers reachable)".to_string(),
+                    };
+                    append_log("download", &format!("{}: {}", item.name, reason));
+                    engine.reject_and_try_next(&id, reason);
                     return;
                 }
             };
@@ -741,6 +871,71 @@ mod tests {
         let sess = Session::new_with_opts(tmp.clone(), opts)
             .await
             .expect("Windows BindDevice should bind 127.0.0.1 with IP_UNICAST_IF");
+        sess.stop().await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Live network test: `NF_BIND=<adapter ip/name> cargo test live_bound -- --ignored --nocapture`
+    /// Probes egress public IP and connects to real peers of the Ubuntu server ISO swarm
+    /// with exactly the production VPN-bound SessionOptions.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_bound_peer_connectivity() {
+        let bind = std::env::var("NF_BIND").expect("set NF_BIND");
+        println!("egress probe: {:?}", probe_bound_egress(&bind).await);
+
+        let tmp = std::env::temp_dir().join("nightfeed-rs-live-test");
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::create_dir_all(&tmp);
+        let opts = SessionOptions {
+            bind_device_name: Some(bind.clone()),
+            ipv4_only: true,
+            disable_local_service_discovery: true,
+            trackers: default_trackers(),
+            persistence: None,
+            ..Default::default()
+        };
+        let sess = Session::new_with_opts(tmp.clone(), opts).await.expect("session");
+        let url = "https://releases.ubuntu.com/noble/ubuntu-24.04.5-live-server-amd64.iso.torrent";
+        let resp = sess
+            .add_torrent(
+                AddTorrent::from_url(url),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("add torrent");
+        let handle = match resp {
+            AddTorrentResponse::Added(_, h) | AddTorrentResponse::AlreadyManaged(_, h) => h,
+            _ => panic!("unexpected response"),
+        };
+        let mut best_live = 0u32;
+        for i in 0..45 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let st = handle.stats();
+            if let Some(l) = st.live.as_ref() {
+                let p = &l.snapshot.peer_stats;
+                best_live = best_live.max(p.live);
+                if i % 5 == 4 {
+                    println!(
+                        "t={}s live={} seen={} connecting={} dead={} bytes={}",
+                        i + 1,
+                        p.live,
+                        p.seen,
+                        p.connecting,
+                        p.dead,
+                        l.snapshot.fetched_bytes
+                    );
+                }
+                if p.live >= 3 && l.snapshot.fetched_bytes > 0 {
+                    break;
+                }
+            }
+        }
+        println!("BEST_LIVE_PEERS={best_live}");
+        let _ = sess.delete(librqbit::api::TorrentIdOrHash::Id(handle.id()), true).await;
         sess.stop().await;
         let _ = fs::remove_dir_all(&tmp);
     }

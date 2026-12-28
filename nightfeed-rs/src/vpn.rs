@@ -369,7 +369,7 @@ fn apply_windows_split_tunnel(vpn_ip: &str, gateway: Option<&str>) {
     let ip_file = dir.join("split-ip.txt");
     let script_file = dir.join("split-tunnel.ps1");
     let _ = fs::write(&ip_file, format!("{}\n{}\n", vpn_ip.trim(), gateway.unwrap_or("").trim()));
-    if !script_file.exists() {
+    {
         let ps = r#"$ErrorActionPreference = 'SilentlyContinue'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $req = Join-Path $dir 'split-ip.txt'
@@ -424,17 +424,94 @@ Set-NetIPInterface -InterfaceIndex $if -AddressFamily IPv4 -WeakHostSend Enabled
     let _ = direct.output();
 
     // Trigger pre-registered NightfeedSplitTunnel scheduled task (elevated, zero UAC prompt!)
-    let mut q = Command::new("schtasks");
-    q.args(["/Query", "/TN", "NightfeedSplitTunnel"]);
-    #[cfg(windows)]
-    q.creation_flags(CREATE_NO_WINDOW);
-    if matches!(q.output(), Ok(o) if o.status.success()) {
+    if split_task_exists() {
         let mut run = Command::new("schtasks");
         run.args(["/Run", "/TN", "NightfeedSplitTunnel"]);
         #[cfg(windows)]
         run.creation_flags(CREATE_NO_WINDOW);
         let _ = run.output();
     }
+}
+
+fn hidden_ps(script: &str) -> Option<String> {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+fn split_task_exists() -> bool {
+    let mut q = Command::new("schtasks");
+    q.args(["/Query", "/TN", "NightfeedSplitTunnel"]);
+    #[cfg(windows)]
+    q.creation_flags(CREATE_NO_WINDOW);
+    matches!(q.output(), Ok(o) if o.status.success())
+}
+
+fn process_is_elevated() -> bool {
+    let mut cmd = Command::new("net");
+    cmd.arg("session");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    matches!(cmd.output(), Ok(o) if o.status.success())
+}
+
+/// `Some("nexthop metric N")` when the VPN adapter has an IPv4 default route. Without one,
+/// Windows rejects every VPN-bound torrent socket (WSAENETUNREACH) → 0 peers.
+fn vpn_default_route(if_idx: u32) -> Option<String> {
+    let out = hidden_ps(&format!(
+        "Get-NetRoute -InterfaceIndex {} -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object {{ \"$($_.NextHop) metric $($_.RouteMetric)\" }}",
+        if_idx
+    ))?;
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// One-time registration of the elevated `NightfeedSplitTunnel` task (identical to Electron).
+/// Shows a single UAC prompt; afterwards route fixes run silently on every connect.
+fn register_split_task_elevated() {
+    let dir = vpn_dir();
+    let ps1 = dir.join("split-tunnel.ps1");
+    let install = dir.join("install-split.ps1");
+    let ps1_s = ps1.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ps1 = '{ps1_s}'\r\n& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1\r\n$task = 'NightfeedSplitTunnel'\r\n$arg = '-NoProfile -ExecutionPolicy Bypass -File \"' + $ps1 + '\"'\r\n$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg\r\n$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest\r\n$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable\r\nRegister-ScheduledTask -TaskName $task -Action $action -Principal $principal -Settings $settings -Force | Out-Null\r\n"
+    );
+    if fs::write(&install, script).is_err() {
+        return;
+    }
+    let install_s = install.to_string_lossy().replace('\'', "''");
+    if process_is_elevated() {
+        let _ = hidden_ps(&format!("& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '{install_s}'"));
+    } else {
+        let _ = hidden_ps(&format!(
+            "Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{install_s}') -Verb RunAs -WindowStyle Hidden -Wait"
+        ));
+    }
+}
+
+/// Route-related OpenVPN log lines for diagnostics (auth tokens redacted).
+fn openvpn_route_lines(log: &str) -> Vec<String> {
+    static TOKEN: OnceLock<Regex> = OnceLock::new();
+    let tok = TOKEN.get_or_init(|| Regex::new(r"(?i)(auth-token(?:-user)?)\s+[^,\s]+").unwrap());
+    log.lines()
+        .filter(|l| {
+            let u = l.to_ascii_uppercase();
+            u.contains("ROUTE") || u.contains("WARNING") || u.contains("ERROR") || u.contains("DCO") || u.contains("TAP-WIN")
+        })
+        .map(|l| tok.replace_all(l.trim(), "$1 [redacted]").chars().take(300).collect())
+        .rev()
+        .take(12)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
 }
 
 fn resolve_config_path(settings: &AppSettings) -> Option<PathBuf> {
@@ -621,6 +698,93 @@ fn kill_pid(pid: u32) {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let _ = cmd.output();
+}
+
+/// Mirrors Electron's `scheduleSplitTunnelFix`: re-applies the split-tunnel routing after
+/// OpenVPN finishes adding routes, then verifies the VPN adapter really has a default route
+/// (required for VPN-bound torrent sockets). Registers the elevated task once if needed.
+async fn split_tunnel_watchdog(
+    inner: Arc<Mutex<VpnInner>>,
+    gen: u64,
+    ip: String,
+    if_idx: u32,
+    log_p: PathBuf,
+) {
+    let same_gen = |inner: &Arc<Mutex<VpnInner>>| inner.lock().unwrap().generation == gen;
+    for secs in [1u64, 2, 5] {
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        if !same_gen(&inner) {
+            return;
+        }
+        let ip2 = ip.clone();
+        let log2 = log_p.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let gw = parse_gateway_from_log(&fs::read_to_string(&log2).unwrap_or_default());
+            apply_windows_split_tunnel(&ip2, gw.as_deref());
+        })
+        .await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    if !same_gen(&inner) {
+        return;
+    }
+
+    let mut route = tokio::task::spawn_blocking(move || vpn_default_route(if_idx))
+        .await
+        .ok()
+        .flatten();
+    if route.is_none() {
+        let has_task = tokio::task::spawn_blocking(split_task_exists).await.unwrap_or(true);
+        if !has_task {
+            append_log(
+                "vpn",
+                "VPN adapter has no default route — registering NightfeedSplitTunnel task (one-time UAC prompt)",
+            );
+            let ip2 = ip.clone();
+            let log2 = log_p.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let gw = parse_gateway_from_log(&fs::read_to_string(&log2).unwrap_or_default());
+                apply_windows_split_tunnel(&ip2, gw.as_deref());
+                register_split_task_elevated();
+            })
+            .await;
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            route = tokio::task::spawn_blocking(move || vpn_default_route(if_idx))
+                .await
+                .ok()
+                .flatten();
+        }
+    }
+
+    let log_txt = fs::read_to_string(&log_p).unwrap_or_default();
+    match &route {
+        Some(r) => append_log(
+            "vpn",
+            &format!("VPN adapter (if {}) default route OK: via {} — torrents can reach peers", if_idx, r),
+        ),
+        None => {
+            append_log(
+                "vpn",
+                &format!(
+                    "VPN adapter (if {}) has NO default route — VPN-bound torrents cannot reach peers. gateway-from-log={:?}",
+                    if_idx,
+                    parse_gateway_from_log(&log_txt)
+                ),
+            );
+            for l in openvpn_route_lines(&log_txt) {
+                append_log("vpn", &format!("ovpn: {}", l));
+            }
+        }
+    }
+    let mut g = inner.lock().unwrap();
+    if g.generation == gen && g.status.state == VpnConnectionState::Connected {
+        if route.is_none() {
+            g.status.last_error = Some(
+                "VPN adapter has no internet route — torrents can't reach peers (approve the UAC prompt or reconnect VPN)".into(),
+            );
+            g.status.message = format!("{} · no torrent route", g.status.message.trim_end_matches(" · no torrent route"));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -916,6 +1080,12 @@ impl VpnManager {
                                 _ => "Connected".into(),
                             };
                             append_log("vpn", &g.status.message);
+                            drop(g);
+                            if let (Some(ip_s), Some(idx)) = (ip.clone(), if_idx) {
+                                let inner2 = inner.clone();
+                                let log_p2 = log_p.clone();
+                                tokio::spawn(split_tunnel_watchdog(inner2, gen, ip_s, idx, log_p2));
+                            }
                         }
                     } else if started.elapsed().as_secs() > 45 {
                         let mut g = inner.lock().unwrap();
