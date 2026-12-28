@@ -1,7 +1,8 @@
 use crate::store::{app_data_dir, append_log};
 use crate::types::{AppSettings, VpnConnectionState, VpnStatus};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use regex::Regex;
+use semver::Version;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,32 @@ use tokio::runtime::Handle;
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+const OPENVPN_DOWNLOADS_URL: &str = "https://openvpn.net/community-downloads/";
+const OPENVPN_RELEASE_PREFIX: &str = "https://swupdate.openvpn.org/community/releases/";
+
+#[derive(Debug, Clone)]
+pub struct OpenVpnReleaseInfo {
+    pub version: String,
+    pub revision: String,
+    pub file_name: String,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum OpenVpnUpdateCheck {
+    UpToDate {
+        installed: String,
+        latest: String,
+    },
+    UpdateAvailable {
+        installed: String,
+        latest: OpenVpnReleaseInfo,
+    },
+    NotInstalled {
+        latest: OpenVpnReleaseInfo,
+    },
+}
 
 const COMMON_OPENVPN_PATHS: &[&str] = &[
     r"C:\Program Files\OpenVPN\bin\openvpn.exe",
@@ -60,6 +87,209 @@ pub fn detect_openvpn() -> Option<String> {
         }
     }
     None
+}
+
+pub fn parse_openvpn_version(output: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)\bOpenVPN\s+(\d+\.\d+\.\d+)").unwrap());
+    re.captures(output).map(|c| c[1].to_string())
+}
+
+pub fn detect_openvpn_version(exe_path: &str) -> Option<String> {
+    let mut cmd = Command::new(exe_path);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output().ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_openvpn_version(&combined)
+}
+
+fn target_openvpn_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_arch = "x86") {
+        "x86"
+    } else {
+        "amd64"
+    }
+}
+
+pub fn parse_latest_openvpn_msi(html: &str, arch: &str) -> Option<OpenVpnReleaseInfo> {
+    let pat = format!(
+        r#"https://swupdate\.openvpn\.org/community/releases/(OpenVPN-(\d+\.\d+\.\d+)-(I(\d+))-{}\.msi)"#,
+        regex::escape(arch)
+    );
+    let re = Regex::new(&pat).ok()?;
+    let mut best: Option<(Version, u32, OpenVpnReleaseInfo)> = None;
+    for cap in re.captures_iter(html) {
+        let url = cap[0].to_string();
+        if !url.starts_with(OPENVPN_RELEASE_PREFIX) || !url.ends_with(".msi") {
+            continue;
+        }
+        let file_name = cap[1].to_string();
+        let ver_str = cap[2].to_string();
+        let rev_str = cap[3].to_string();
+        let rev_num = cap[4].parse::<u32>().unwrap_or(0);
+        let Ok(ver) = Version::parse(&ver_str) else {
+            continue;
+        };
+        let is_newer = match &best {
+            None => true,
+            Some((bver, brev, _)) => ver > *bver || (ver == *bver && rev_num > *brev),
+        };
+        if is_newer {
+            best = Some((
+                ver,
+                rev_num,
+                OpenVpnReleaseInfo {
+                    version: ver_str,
+                    revision: rev_str,
+                    file_name,
+                    download_url: url,
+                },
+            ));
+        }
+    }
+    best.map(|(_, _, info)| info)
+}
+
+pub async fn check_openvpn_update(installed_version: Option<String>) -> Result<OpenVpnUpdateCheck> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent("Nightfeed/3.0")
+        .build()?;
+    let html = client
+        .get(OPENVPN_DOWNLOADS_URL)
+        .send()
+        .await
+        .context("Failed to reach openvpn.net")?
+        .error_for_status()
+        .context("openvpn.net returned an error")?
+        .text()
+        .await?;
+
+    let arch = target_openvpn_arch();
+    let latest = parse_latest_openvpn_msi(&html, arch).ok_or_else(|| {
+        anyhow!(
+            "Could not find an official OpenVPN {} Windows MSI on openvpn.net",
+            arch
+        )
+    })?;
+
+    match installed_version {
+        None => Ok(OpenVpnUpdateCheck::NotInstalled { latest }),
+        Some(inst) => {
+            let inst_ver = Version::parse(inst.trim()).ok();
+            let lat_ver = Version::parse(latest.version.trim()).ok();
+            match (inst_ver, lat_ver) {
+                (Some(iv), Some(lv)) if lv > iv => Ok(OpenVpnUpdateCheck::UpdateAvailable {
+                    installed: inst,
+                    latest,
+                }),
+                _ => Ok(OpenVpnUpdateCheck::UpToDate {
+                    installed: inst,
+                    latest: latest.version,
+                }),
+            }
+        }
+    }
+}
+
+pub async fn download_openvpn_msi(
+    info: &OpenVpnReleaseInfo,
+    on_progress: impl Fn(u8) + Send + 'static,
+) -> Result<PathBuf> {
+    if !info.download_url.starts_with(OPENVPN_RELEASE_PREFIX)
+        || !info.download_url.ends_with(".msi")
+    {
+        return Err(anyhow!("Refused untrusted OpenVPN download URL"));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .user_agent("Nightfeed/3.0")
+        .build()?;
+    let mut resp = client
+        .get(&info.download_url)
+        .send()
+        .await
+        .context("Failed to start OpenVPN MSI download")?
+        .error_for_status()?;
+
+    let total = resp.content_length().unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join("nightfeed-updates");
+    fs::create_dir_all(&temp_dir)?;
+    let safe_name: String = info
+        .file_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let dest = temp_dir.join(if safe_name.ends_with(".msi") {
+        safe_name
+    } else {
+        format!("OpenVPN-{}.msi", info.version)
+    });
+    let tmp = dest.with_extension("msi.part");
+
+    let mut file = fs::File::create(&tmp)?;
+    let mut downloaded: u64 = 0;
+    let mut last_pct: u8 = 255;
+    let mut header_buf = Vec::with_capacity(8);
+
+    while let Some(chunk) = resp.chunk().await? {
+        if header_buf.len() < 4 {
+            let need = 4 - header_buf.len();
+            header_buf.extend_from_slice(&chunk[..chunk.len().min(need)]);
+        }
+        file.write_all(&chunk)?;
+        downloaded += chunk.len() as u64;
+        if total > 0 {
+            let pct = ((downloaded.saturating_mul(100)) / total).min(100) as u8;
+            if pct != last_pct {
+                last_pct = pct;
+                on_progress(pct);
+            }
+        }
+    }
+    file.flush()?;
+    drop(file);
+
+    // Verify OLE Compound File magic bytes (D0 CF 11 E0) expected for a valid Windows MSI
+    if header_buf.as_slice() != [0xD0, 0xCF, 0x11, 0xE0] {
+        let _ = fs::remove_file(&tmp);
+        return Err(anyhow!(
+            "Downloaded file is not a valid Windows MSI installer"
+        ));
+    }
+
+    let _ = fs::remove_file(&dest);
+    fs::rename(&tmp, &dest)?;
+    on_progress(100);
+    append_log(
+        "vpn",
+        &format!("Downloaded OpenVPN {} installer to {}", info.version, dest.display()),
+    );
+    Ok(dest)
+}
+
+pub fn launch_openvpn_installer(msi_path: &Path) -> Result<()> {
+    if !msi_path.is_file() {
+        return Err(anyhow!("OpenVPN installer file not found"));
+    }
+    append_log(
+        "vpn",
+        &format!("Launching OpenVPN MSI installer: {}", msi_path.display()),
+    );
+    Command::new("msiexec.exe")
+        .arg("/i")
+        .arg(msi_path)
+        .spawn()
+        .context("Failed to launch msiexec.exe")?;
+    Ok(())
 }
 
 pub fn import_ovpn_config(src: &Path) -> Result<(String, String)> {
@@ -275,6 +505,7 @@ struct VpnInner {
 impl VpnManager {
     pub fn new(rt: Handle, settings: &AppSettings) -> Self {
         let ovpn = detect_openvpn();
+        let ovpn_ver = ovpn.as_deref().and_then(detect_openvpn_version);
         let cfg = resolve_config_path(settings);
         let mut st = VpnStatus {
             enabled: settings.vpn_enabled,
@@ -282,6 +513,7 @@ impl VpnManager {
             message: "Disconnected".into(),
             openvpn_found: ovpn.is_some(),
             openvpn_path: ovpn,
+            openvpn_version: ovpn_ver,
             config_path: cfg.as_ref().map(|p| p.to_string_lossy().to_string()),
             config_name: if settings.vpn_config_name.is_empty() {
                 cfg.as_ref()
@@ -542,6 +774,15 @@ impl VpnManager {
         });
     }
 
+    pub fn refresh_openvpn_installation(&self) {
+        let ovpn = detect_openvpn();
+        let ver = ovpn.as_deref().and_then(detect_openvpn_version);
+        let mut g = self.inner.lock().unwrap();
+        g.status.openvpn_found = ovpn.is_some();
+        g.status.openvpn_path = ovpn;
+        g.status.openvpn_version = ver;
+    }
+
     pub fn disconnect(&self) {
         let mut g = self.inner.lock().unwrap();
         g.generation += 1;
@@ -558,5 +799,38 @@ impl VpnManager {
         } else {
             "Disconnected".into()
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_openvpn_cli_version_output() {
+        let out = "OpenVPN 2.6.12 [git:v2.6.12/038a94bae57a446c] Windows [SSL (OpenSSL)] [LZO]\nlibrary versions: OpenSSL 3.3.1";
+        assert_eq!(parse_openvpn_version(out).as_deref(), Some("2.6.12"));
+        assert_eq!(
+            parse_openvpn_version("OpenVPN 2.7.10 x86_64-w64-mingw32").as_deref(),
+            Some("2.7.10")
+        );
+    }
+
+    #[test]
+    fn picks_newest_official_msi_for_arch() {
+        let html = r#"
+            <a href="https://swupdate.openvpn.org/community/releases/OpenVPN-2.6.14-I001-amd64.msi">old</a>
+            <a href="https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.10-I001-amd64.msi">new1</a>
+            <a href="https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.10-I002-amd64.msi">new2</a>
+            <a href="https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.10-I001-arm64.msi">arm</a>
+            <a href="https://evil.example/OpenVPN-9.9.9-I001-amd64.msi">spoof</a>
+        "#;
+        let latest = parse_latest_openvpn_msi(html, "amd64").unwrap();
+        assert_eq!(latest.version, "2.7.10");
+        assert_eq!(latest.revision, "I002");
+        assert_eq!(
+            latest.download_url,
+            "https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.10-I002-amd64.msi"
+        );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "nightfeed-rs"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 edition = "2021"
 license = "MIT"
 description = "Nightfeed — Native Rust desktop TV show & movie manager (Beta)"

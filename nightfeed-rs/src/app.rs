@@ -19,7 +19,7 @@ use crate::types::{
     APP_VERSION,
 };
 use crate::updater::{self, UpdateCheckResult};
-use crate::vpn::{self, VpnManager};
+use crate::vpn::{self, OpenVpnReleaseInfo, OpenVpnUpdateCheck, VpnManager};
 use crate::web_portal::{self, PortalEvent, WebPortalManager};
 use chrono::{Datelike, Duration, Local, Utc};
 use egui::{Align, Color32, Frame, Layout, RichText, Rounding, ScrollArea, Stroke, Ui, Vec2};
@@ -109,6 +109,9 @@ enum BgEvent {
     FtpTestDone(Result<String, String>),
     FtpUploadDone(Result<String, String>),
     AddonCatalogLoaded(Result<Vec<CatalogAddonInfo>, String>),
+    OpenVpnUpdateChecked(Result<OpenVpnUpdateCheck, String>),
+    OpenVpnDownloadProgress(u8),
+    OpenVpnDownloaded(Result<PathBuf, String>),
 }
 
 fn fmt_bytes(b: u64) -> String {
@@ -192,6 +195,15 @@ pub struct NightfeedApp {
     update_message: Option<String>,
     update_error: Option<String>,
 
+    // OpenVPN update checker state
+    ovpn_checking: bool,
+    ovpn_downloading: bool,
+    ovpn_progress: Option<u8>,
+    ovpn_available: Option<OpenVpnReleaseInfo>,
+    ovpn_installer_path: Option<PathBuf>,
+    ovpn_message: Option<String>,
+    ovpn_error: Option<String>,
+
     // Logs state
     log_path: Option<PathBuf>,
     log_text: String,
@@ -272,6 +284,19 @@ impl NightfeedApp {
         let installed_addons = addons::list_installed_addons();
         let addon_settings_cache = addons::read_addon_settings();
 
+        // Quiet startup check for newer official OpenVPN Community Windows release (never auto-downloads)
+        {
+            let installed_ver = vpn.status().openvpn_version.clone();
+            let tx = bg_tx.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                let res = vpn::check_openvpn_update(installed_ver)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgEvent::OpenVpnUpdateChecked(res));
+            });
+        }
+
         append_log(
             "app",
             &format!(
@@ -330,6 +355,13 @@ impl NightfeedApp {
             update_installer_path: None,
             update_message: None,
             update_error: None,
+            ovpn_checking: false,
+            ovpn_downloading: false,
+            ovpn_progress: None,
+            ovpn_available: None,
+            ovpn_installer_path: None,
+            ovpn_message: None,
+            ovpn_error: None,
             log_path,
             log_text,
             log_filter: String::new(),
@@ -762,6 +794,68 @@ impl NightfeedApp {
                     match res {
                         Ok(list) => self.addon_catalog = list,
                         Err(e) => self.set_toast(format!("Addon catalog fetch failed: {}", e), true),
+                    }
+                }
+                BgEvent::OpenVpnUpdateChecked(res) => {
+                    self.ovpn_checking = false;
+                    match res {
+                        Ok(OpenVpnUpdateCheck::UpToDate { installed, latest }) => {
+                            self.ovpn_available = None;
+                            self.ovpn_installer_path = None;
+                            self.ovpn_error = None;
+                            self.ovpn_message = Some(format!(
+                                "OpenVPN is up to date (v{}, latest v{})",
+                                installed, latest
+                            ));
+                        }
+                        Ok(OpenVpnUpdateCheck::UpdateAvailable { installed, latest }) => {
+                            self.ovpn_error = None;
+                            self.ovpn_message = Some(format!(
+                                "New OpenVPN v{} ({}) available (installed: v{})",
+                                latest.version, latest.revision, installed
+                            ));
+                            self.ovpn_available = Some(latest);
+                        }
+                        Ok(OpenVpnUpdateCheck::NotInstalled { latest }) => {
+                            self.ovpn_error = None;
+                            self.ovpn_message = Some(format!(
+                                "OpenVPN not installed — official v{} ({}) available to download",
+                                latest.version, latest.revision
+                            ));
+                            self.ovpn_available = Some(latest);
+                        }
+                        Err(e) => {
+                            self.ovpn_error = Some(e.clone());
+                            self.ovpn_message = Some(format!("OpenVPN update check failed: {}", e));
+                        }
+                    }
+                }
+                BgEvent::OpenVpnDownloadProgress(pct) => {
+                    self.ovpn_progress = Some(pct);
+                    if let Some(ref info) = self.ovpn_available {
+                        self.ovpn_message = Some(format!(
+                            "Downloading OpenVPN v{}… {}%",
+                            info.version, pct
+                        ));
+                    }
+                }
+                BgEvent::OpenVpnDownloaded(res) => {
+                    self.ovpn_downloading = false;
+                    match res {
+                        Ok(path) => {
+                            self.ovpn_progress = Some(100);
+                            self.ovpn_installer_path = Some(path);
+                            self.ovpn_error = None;
+                            self.ovpn_message = Some(
+                                "OpenVPN MSI downloaded & verified — click Install OpenVPN to run setup"
+                                    .into(),
+                            );
+                        }
+                        Err(e) => {
+                            self.ovpn_progress = None;
+                            self.ovpn_error = Some(e.clone());
+                            self.ovpn_message = Some(format!("OpenVPN download failed: {}", e));
+                        }
                     }
                 }
             }
@@ -1423,6 +1517,52 @@ impl NightfeedApp {
         });
     }
 
+    fn check_openvpn_updates(&mut self, ctx: &egui::Context) {
+        if self.ovpn_checking || self.ovpn_downloading {
+            return;
+        }
+        self.vpn.refresh_openvpn_installation();
+        let installed_ver = self.vpn.status().openvpn_version.clone();
+        self.ovpn_checking = true;
+        self.ovpn_error = None;
+        self.ovpn_message = Some("Checking openvpn.net for latest Windows release…".into());
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = vpn::check_openvpn_update(installed_ver)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::OpenVpnUpdateChecked(res));
+            c.request_repaint();
+        });
+    }
+
+    fn download_openvpn_update(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.ovpn_available.clone() else {
+            return;
+        };
+        if self.ovpn_downloading {
+            return;
+        }
+        self.ovpn_downloading = true;
+        self.ovpn_progress = Some(0);
+        self.ovpn_error = None;
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let tx_prog = tx.clone();
+            let c_prog = c.clone();
+            let res = vpn::download_openvpn_msi(&info, move |pct| {
+                let _ = tx_prog.send(BgEvent::OpenVpnDownloadProgress(pct));
+                c_prog.request_repaint();
+            })
+            .await
+            .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::OpenVpnDownloaded(res));
+            c.request_repaint();
+        });
+    }
+
     fn draw_poster(&mut self, ui: &mut Ui, url: Option<&str>, size: Vec2, wide: bool) {
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let painter = ui.painter();
@@ -1553,6 +1693,20 @@ impl NightfeedApp {
                             .clicked()
                         {
                             self.tab = Tab::Settings;
+                        }
+                    }
+                    if let Some(ref ovpn_info) = self.ovpn_available {
+                        if vpn_st.openvpn_found {
+                            if ui
+                                .button(
+                                    RichText::new(format!("OpenVPN v{} available", ovpn_info.version))
+                                        .size(11.0)
+                                        .color(GOLD),
+                                )
+                                .clicked()
+                            {
+                                self.tab = Tab::Settings;
+                            }
                         }
                     }
                 });
@@ -3395,15 +3549,108 @@ impl NightfeedApp {
                         VpnConnectionState::Disconnected => TEXT_DIM,
                     };
                     ui.label(RichText::new(&vpn_st.message).color(col));
+                    let ovpn_summary = match (&vpn_st.openvpn_version, &vpn_st.openvpn_path) {
+                        (Some(v), Some(p)) => format!("v{} ({})", v, p),
+                        (None, Some(p)) => p.clone(),
+                        _ => "Not installed".into(),
+                    };
                     ui.label(
                         RichText::new(format!(
                             "OpenVPN: {} · Profile: {}",
-                            vpn_st.openvpn_path.as_deref().unwrap_or("Not found"),
+                            ovpn_summary,
                             vpn_st.config_name.as_deref().unwrap_or("None")
                         ))
                         .size(11.0)
                         .color(TEXT_DIM),
                     );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.ovpn_checking && !self.ovpn_downloading,
+                                egui::Button::new(if self.ovpn_checking {
+                                    "Checking OpenVPN…"
+                                } else {
+                                    "Check OpenVPN update"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            let ctx = ui.ctx().clone();
+                            self.check_openvpn_updates(&ctx);
+                        }
+                        if ui.button("Re-detect").clicked() {
+                            self.vpn.refresh_openvpn_installation();
+                            let st = self.vpn.status();
+                            let msg = match st.openvpn_version {
+                                Some(v) => format!("Detected OpenVPN v{}", v),
+                                None if st.openvpn_found => "Detected OpenVPN".into(),
+                                None => "OpenVPN not found on this PC".into(),
+                            };
+                            self.set_toast(msg, !st.openvpn_found);
+                        }
+                        if let Some(ref info) = self.ovpn_available.clone() {
+                            if self.ovpn_installer_path.is_none() {
+                                let label = match self.ovpn_progress {
+                                    Some(p) if self.ovpn_downloading => {
+                                        format!("Downloading OpenVPN… {}%", p)
+                                    }
+                                    _ => format!("Download OpenVPN v{}", info.version),
+                                };
+                                if ui
+                                    .add_enabled(!self.ovpn_downloading, egui::Button::new(label))
+                                    .clicked()
+                                {
+                                    let ctx = ui.ctx().clone();
+                                    self.download_openvpn_update(&ctx);
+                                }
+                            }
+                        }
+                        if let Some(ref msi) = self.ovpn_installer_path.clone() {
+                            let ver_lbl = self
+                                .ovpn_available
+                                .as_ref()
+                                .map(|i| format!("Install OpenVPN v{}", i.version))
+                                .unwrap_or_else(|| "Install OpenVPN".into());
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(ver_lbl).color(Color32::BLACK))
+                                        .fill(GOLD),
+                                )
+                                .clicked()
+                            {
+                                // Disconnect tunnel first so MSI can cleanly replace openvpn.exe
+                                if vpn_st.state == VpnConnectionState::Connected
+                                    || vpn_st.state == VpnConnectionState::Connecting
+                                {
+                                    self.vpn.disconnect();
+                                }
+                                match vpn::launch_openvpn_installer(msi) {
+                                    Ok(()) => self.set_toast(
+                                        "OpenVPN installer launched — click Re-detect after setup finishes",
+                                        false,
+                                    ),
+                                    Err(e) => self.set_toast(
+                                        format!("Could not launch OpenVPN installer: {}", e),
+                                        true,
+                                    ),
+                                }
+                            }
+                        }
+                    });
+                    if let Some(ref msg) = self.ovpn_message {
+                        ui.label(
+                            RichText::new(msg)
+                                .size(11.0)
+                                .color(if self.ovpn_error.is_some() {
+                                    WARN_RED
+                                } else if self.ovpn_available.is_some() {
+                                    GOLD
+                                } else {
+                                    OK_GREEN
+                                }),
+                        );
+                    }
                     ui.add_space(6.0);
                     if ui
                         .checkbox(
