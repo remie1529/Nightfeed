@@ -1,13 +1,17 @@
 use crate::store::{app_data_dir, append_log};
 use crate::types::{AppSettings, VpnConnectionState, VpnStatus};
 use anyhow::{anyhow, Context, Result};
+use rand::Rng;
 use regex::Regex;
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
 
 #[cfg(windows)]
@@ -60,6 +64,21 @@ pub fn auth_file_path() -> PathBuf {
 
 pub fn ovpn_log_path() -> PathBuf {
     vpn_dir().join("ovpn.log")
+}
+
+fn mgmt_pw_path() -> PathBuf {
+    vpn_dir().join("mgmt-rust.pw")
+}
+
+fn mgmt_state_path() -> PathBuf {
+    vpn_dir().join("rust-mgmt.json")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedMgmt {
+    port: u16,
+    password: String,
+    pid: Option<u32>,
 }
 
 pub fn detect_openvpn() -> Option<String> {
@@ -700,6 +719,162 @@ fn kill_pid(pid: u32) {
     let _ = cmd.output();
 }
 
+fn count_openvpn_processes() -> usize {
+    let mut cmd = Command::new("tasklist");
+    cmd.args(["/FI", "IMAGENAME eq openvpn.exe", "/NH"]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if let Ok(out) = cmd.output() {
+        let s = String::from_utf8_lossy(&out.stdout);
+        return s
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().contains("openvpn.exe"))
+            .count();
+    }
+    0
+}
+
+fn pick_free_local_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .unwrap_or(25341)
+}
+
+fn generate_mgmt_password() -> String {
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// Sends `signal SIGTERM` over OpenVPN's local TCP management interface.
+/// This cleanly shuts down OpenVPN even when spawned as SYSTEM by OpenVPNServiceInteractive
+/// (where a non-admin `taskkill` would fail with Access Denied and leak zombie tunnels).
+fn send_management_sigterm(port: u16, password: &str) -> bool {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
+
+    let mut buf = [0u8; 1024];
+    let mut acc = String::new();
+    for _ in 0..6 {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                let up = acc.to_ascii_uppercase();
+                if up.contains("ENTER PASSWORD:") {
+                    if stream
+                        .write_all(format!("{}\r\n", password).as_bytes())
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    let _ = stream.flush();
+                    acc.clear();
+                    for _ in 0..6 {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(m) => {
+                                acc.push_str(&String::from_utf8_lossy(&buf[..m]));
+                                let u2 = acc.to_ascii_uppercase();
+                                if u2.contains("SUCCESS") || u2.contains(">INFO:") {
+                                    break;
+                                }
+                                if u2.contains("ERROR:") {
+                                    return false;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    break;
+                }
+                if up.contains(">INFO:") || up.contains("SUCCESS") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    if stream.write_all(b"signal SIGTERM\r\n").is_err() {
+        return false;
+    }
+    let _ = stream.flush();
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.read(&mut buf);
+    true
+}
+
+fn stop_openvpn_gracefully(mgmt: Option<(u16, String)>, pid: Option<u32>) {
+    if let Some((port, pw)) = mgmt {
+        let sent = send_management_sigterm(port, &pw);
+        if sent {
+            append_log("vpn", &format!("Sent SIGTERM to OpenVPN management port {}", port));
+        }
+        if let Some(p) = pid {
+            for _ in 0..14 {
+                if !is_pid_alive(p) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        } else if sent {
+            std::thread::sleep(Duration::from_millis(350));
+        }
+    }
+    if let Some(p) = pid {
+        if is_pid_alive(p) {
+            kill_pid(p);
+        }
+    }
+}
+
+fn save_mgmt_state(port: u16, password: &str, pid: Option<u32>) {
+    let st = PersistedMgmt {
+        port,
+        password: password.to_string(),
+        pid,
+    };
+    if let Ok(json) = serde_json::to_string(&st) {
+        let _ = fs::write(mgmt_state_path(), json);
+    }
+}
+
+fn clear_mgmt_state_files() {
+    let _ = fs::remove_file(mgmt_state_path());
+    let _ = fs::remove_file(mgmt_pw_path());
+}
+
+/// If a previous Nightfeed Rust instance crashed or updated without stopping its OpenVPN,
+/// cleanly shut it down via the persisted management port before launching a new tunnel.
+fn cleanup_previous_managed_openvpn() {
+    let path = mgmt_state_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let _ = fs::remove_file(&path);
+    if let Ok(st) = serde_json::from_str::<PersistedMgmt>(&raw) {
+        stop_openvpn_gracefully(Some((st.port, st.password)), st.pid);
+    }
+}
+
+fn cleanup_old_session_logs(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with("ovpn-rust-") && name.ends_with(".log") {
+            let _ = fs::remove_file(ent.path());
+        }
+    }
+}
+
 /// Mirrors Electron's `scheduleSplitTunnelFix`: re-applies the split-tunnel routing after
 /// OpenVPN finishes adding routes, then verifies the VPN adapter really has a default route
 /// (required for VPN-bound torrent sockets). Registers the elevated task once if needed.
@@ -796,6 +971,7 @@ pub struct VpnManager {
 struct VpnInner {
     status: VpnStatus,
     pid: Option<u32>,
+    mgmt: Option<(u16, String)>,
     generation: u64,
 }
 
@@ -832,6 +1008,7 @@ impl VpnManager {
             inner: Arc::new(Mutex::new(VpnInner {
                 status: st,
                 pid: None,
+                mgmt: None,
                 generation: 0,
             })),
             rt,
@@ -866,11 +1043,10 @@ impl VpnManager {
     pub fn connect(&self, settings: AppSettings) {
         let inner = self.inner.clone();
         self.rt.spawn(async move {
-            let gen = {
+            let (gen, prev_pid, prev_mgmt) = {
                 let mut g = inner.lock().unwrap();
-                if let Some(old_pid) = g.pid.take() {
-                    kill_pid(old_pid);
-                }
+                let prev_pid = g.pid.take();
+                let prev_mgmt = g.mgmt.take();
                 g.generation += 1;
                 g.status.state = VpnConnectionState::Connecting;
                 g.status.message = "Starting OpenVPN (split tunnel)…".into();
@@ -879,8 +1055,18 @@ impl VpnManager {
                 g.status.bind_if_index = None;
                 g.status.bind_device_name = None;
                 g.status.kill_switch = settings.vpn_enabled && settings.vpn_require_for_torrents;
-                g.generation
+                (g.generation, prev_pid, prev_mgmt)
             };
+
+            // Gracefully terminate any previous Rust-managed OpenVPN (works even for SYSTEM
+            // Interactive Service processes via management SIGTERM).
+            let _ = tokio::task::spawn_blocking(move || {
+                if prev_pid.is_some() || prev_mgmt.is_some() {
+                    stop_openvpn_gracefully(prev_mgmt, prev_pid);
+                }
+                cleanup_previous_managed_openvpn();
+            })
+            .await;
 
             let exe = match detect_openvpn() {
                 Some(p) => p,
@@ -911,6 +1097,7 @@ impl VpnManager {
 
             let dir = vpn_dir();
             let _ = fs::create_dir_all(&dir);
+            cleanup_old_session_logs(&dir);
             if cfg_path == stored_config_path() {
                 if let Ok(raw) = fs::read_to_string(&cfg_path) {
                     let sanitized = sanitize_ovpn_for_split_tunnel(&raw);
@@ -919,17 +1106,45 @@ impl VpnManager {
                     }
                 }
             }
-            let log_p = ovpn_log_path();
+
+            // Use a fresh per-session log file so a locked/stale ovpn.log from any leftover
+            // OpenVPN process can NEVER be misread as the active connection.
+            let ts_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let log_name = format!("ovpn-rust-{}-{}.log", ts_ms, gen);
+            let log_p = dir.join(&log_name);
             let _ = fs::write(&log_p, "");
 
-            // Match Electron's proven split-tunnel flags: ignore full-tunnel redirect/DNS,
-            // keep route-gateway & install a high-metric default route on TAP so VPN-bound
-            // torrent sockets reach peers while LAN stays the system default (Plex/Live TV).
+            let mgmt_port = pick_free_local_port();
+            let mgmt_pw = generate_mgmt_password();
+            let mgmt_pw_file = mgmt_pw_path();
+            let _ = fs::write(&mgmt_pw_file, format!("{}\n", mgmt_pw));
+
+            let cfg_arg = if cfg_path.parent() == Some(dir.as_path()) {
+                cfg_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| cfg_path.to_string_lossy().to_string())
+            } else {
+                cfg_path.to_string_lossy().to_string()
+            };
+
+            // Match Electron's proven split-tunnel flags + local TCP management interface:
+            // ignore full-tunnel redirect/DNS, keep route-gateway & install a high-metric default
+            // route on TAP so VPN-bound torrent sockets reach peers while LAN stays default.
             let mut args: Vec<String> = vec![
+                "--cd".into(),
+                dir.to_string_lossy().to_string(),
                 "--config".into(),
-                cfg_path.to_string_lossy().to_string(),
+                cfg_arg,
                 "--log".into(),
-                log_p.to_string_lossy().to_string(),
+                log_name,
+                "--management".into(),
+                "127.0.0.1".into(),
+                mgmt_port.to_string(),
+                "mgmt-rust.pw".into(),
                 "--route-metric".into(),
                 "999".into(),
                 "--route-delay".into(),
@@ -973,7 +1188,7 @@ impl VpnManager {
                     format!("{}\n{}\n", settings.vpn_username.trim(), settings.vpn_password),
                 );
                 args.push("--auth-user-pass".into());
-                args.push(auth_p.to_string_lossy().to_string());
+                args.push("auth-user-pass.txt".into());
             }
 
             let opt_line = args
@@ -1017,15 +1232,26 @@ impl VpnManager {
                 }
             };
 
-            {
+            let stale = {
                 let mut g = inner.lock().unwrap();
                 if g.generation != gen {
-                    kill_pid(pid);
-                    return;
+                    true
+                } else {
+                    g.pid = Some(pid);
+                    g.mgmt = Some((mgmt_port, mgmt_pw.clone()));
+                    false
                 }
-                g.pid = Some(pid);
+            };
+            if stale {
+                let pw_c = mgmt_pw.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    stop_openvpn_gracefully(Some((mgmt_port, pw_c)), Some(pid));
+                })
+                .await;
+                return;
             }
-            append_log("vpn", &format!("OpenVPN started (PID {})", pid));
+            save_mgmt_state(mgmt_port, &mgmt_pw, Some(pid));
+            append_log("vpn", &format!("OpenVPN started (PID {}, mgmt 127.0.0.1:{})", pid, mgmt_port));
 
             // Poll ovpn.log for up to 45s until connected, then monitor liveness.
             let started = std::time::Instant::now();
@@ -1052,20 +1278,31 @@ impl VpnManager {
 
                 if current_state == VpnConnectionState::Connecting {
                     if log_indicates_connected(&log_txt) {
+                        let _ = fs::write(ovpn_log_path(), &log_txt);
                         let ip = parse_ip_from_log(&log_txt);
                         let gw = parse_gateway_from_log(&log_txt);
-                        let (if_idx, dev_name) = if let Some(ref ip_str) = ip {
+                        let (if_idx, dev_name, ovpn_count) = if let Some(ref ip_str) = ip {
                             let ip_clone = ip_str.clone();
                             let gw_clone = gw.clone();
                             tokio::task::spawn_blocking(move || {
                                 apply_windows_split_tunnel(&ip_clone, gw_clone.as_deref());
-                                windows_adapter_for_ip(&ip_clone)
+                                let (idx, name) = windows_adapter_for_ip(&ip_clone);
+                                (idx, name, count_openvpn_processes())
                             })
                             .await
-                            .unwrap_or((None, None))
+                            .unwrap_or((None, None, 1))
                         } else {
-                            (None, None)
+                            (None, None, 1)
                         };
+                        if ovpn_count > 1 {
+                            append_log(
+                                "vpn",
+                                &format!(
+                                    "Warning: {} openvpn.exe processes running (leftover processes from earlier runs may hold extra TAP adapters)",
+                                    ovpn_count
+                                ),
+                            );
+                        }
                         let mut g = inner.lock().unwrap();
                         if g.generation == gen {
                             g.status.state = VpnConnectionState::Connected;
@@ -1135,21 +1372,27 @@ impl VpnManager {
     }
 
     pub fn disconnect(&self) {
-        let mut g = self.inner.lock().unwrap();
-        g.generation += 1;
-        if let Some(pid) = g.pid.take() {
-            kill_pid(pid);
-        }
-        g.status.state = VpnConnectionState::Disconnected;
-        g.status.bind_address = None;
-        g.status.bind_if_index = None;
-        g.status.bind_device_name = None;
-        g.status.kill_switch = g.status.enabled && g.status.require_for_torrents;
-        g.status.message = if g.status.kill_switch {
-            "Disconnected (kill switch active)".into()
-        } else {
-            "Disconnected".into()
+        let (pid, mgmt) = {
+            let mut g = self.inner.lock().unwrap();
+            g.generation += 1;
+            let pid = g.pid.take();
+            let mgmt = g.mgmt.take();
+            g.status.state = VpnConnectionState::Disconnected;
+            g.status.bind_address = None;
+            g.status.bind_if_index = None;
+            g.status.bind_device_name = None;
+            g.status.kill_switch = g.status.enabled && g.status.require_for_torrents;
+            g.status.message = if g.status.kill_switch {
+                "Disconnected (kill switch active)".into()
+            } else {
+                "Disconnected".into()
+            };
+            (pid, mgmt)
         };
+        if pid.is_some() || mgmt.is_some() {
+            stop_openvpn_gracefully(mgmt, pid);
+        }
+        clear_mgmt_state_files();
     }
 }
 
@@ -1183,5 +1426,31 @@ mod tests {
             latest.download_url,
             "https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.10-I002-amd64.msi"
         );
+    }
+
+    #[test]
+    fn management_sigterm_authenticates_and_sends_signal() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_pw = "deadbeefcafebabe0123456789abcdef";
+
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+            sock.write_all(b"ENTER PASSWORD:").unwrap();
+            let mut buf = [0u8; 256];
+            let n = sock.read(&mut buf).unwrap();
+            let pw_line = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert_eq!(pw_line.trim(), expected_pw);
+            sock.write_all(b"SUCCESS: password is correct\r\n>INFO:OpenVPN Management Interface\r\n")
+                .unwrap();
+            let n2 = sock.read(&mut buf).unwrap();
+            let cmd = String::from_utf8_lossy(&buf[..n2]).to_string();
+            assert_eq!(cmd.trim(), "signal SIGTERM");
+            sock.write_all(b"SUCCESS: signal SIGTERM thrown\r\n").unwrap();
+        });
+
+        assert!(send_management_sigterm(port, expected_pw));
+        srv.join().unwrap();
     }
 }

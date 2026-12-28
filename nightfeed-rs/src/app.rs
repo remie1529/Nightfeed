@@ -8310,6 +8310,7 @@ impl NightfeedApp {
             self.download_update(&ctx);
         }
         if let Some(installer) = do_install_update {
+            self.vpn.disconnect();
             if let Err(e) = updater::launch_installer_and_exit(&installer) {
                 self.set_toast(format!("Install launch failed: {}", e), true);
             }
