@@ -410,18 +410,29 @@ Set-NetIPInterface -InterfaceIndex $if -AddressFamily IPv4 -InterfaceMetric 4500
 foreach ($pfx in @('0.0.0.0/1','128.0.0.0/1','::/1','8000::/1')) {
   Get-NetRoute -InterfaceIndex $if -DestinationPrefix $pfx | Remove-NetRoute -Confirm:$false
 }
-$def = Get-NetRoute -InterfaceIndex $if -DestinationPrefix '0.0.0.0/0' | Select-Object -First 1
-if ($def) {
-  Set-NetRoute -InterfaceIndex $if -DestinationPrefix '0.0.0.0/0' -RouteMetric 5000 | Out-Null
-} else {
-  $hop = $gw
-  if (-not $hop -or $hop -eq '0.0.0.0') {
-    $hop = (Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 |
-      Where-Object { $_.NextHop -ne '0.0.0.0' -and $_.DestinationPrefix -notmatch '^224\.' } |
-      Select-Object -First 1).NextHop
+# Purge any stale persistent 0.0.0.0/0 routes on the VPN adapter (old VPN gateways black-hole traffic!).
+Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -PolicyStore PersistentStore | Remove-NetRoute -Confirm:$false
+$hop = $gw
+if (-not $hop -or $hop -eq '0.0.0.0') {
+  $hop = (Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 |
+    Where-Object { $_.NextHop -ne '0.0.0.0' -and $_.DestinationPrefix -notmatch '^224\.' } |
+    Select-Object -First 1).NextHop
+}
+if ($hop) {
+  Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' |
+    Where-Object { $_.NextHop -ne $hop } |
+    Remove-NetRoute -Confirm:$false
+  $def = Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' |
+    Where-Object { $_.NextHop -eq $hop } | Select-Object -First 1
+  if ($def) {
+    Set-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -NextHop $hop -RouteMetric 5000 -PolicyStore ActiveStore | Out-Null
+  } else {
+    New-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -NextHop $hop -RouteMetric 5000 -PolicyStore ActiveStore | Out-Null
   }
-  if ($hop) {
-    New-NetRoute -InterfaceIndex $if -DestinationPrefix '0.0.0.0/0' -NextHop $hop -RouteMetric 5000 | Out-Null
+} else {
+  $def = Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | Select-Object -First 1
+  if ($def) {
+    Set-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -RouteMetric 5000 -PolicyStore ActiveStore | Out-Null
   }
 }
 Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 |
@@ -476,10 +487,11 @@ fn split_task_uses_console() -> bool {
     false
 }
 
-fn split_tunnel_already_ok(if_idx: u32) -> bool {
+fn split_tunnel_already_ok(if_idx: u32, expected_gw: Option<&str>) -> bool {
+    let gw_filter = expected_gw.unwrap_or("").replace('\'', "");
     let out = hidden_ps(&format!(
-        "$if = {}; $nic = Get-NetIPInterface -InterfaceIndex $if -AddressFamily IPv4 -ErrorAction SilentlyContinue; $def = Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1; $hijack = Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/1','128.0.0.0/1' -ErrorAction SilentlyContinue; $badLan = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {{ $_.InterfaceIndex -ne $if }} | ForEach-Object {{ Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue }} | Where-Object {{ $_.WeakHostSend -eq 'Enabled' }}; if ($nic -and $nic.InterfaceMetric -ge 4000 -and $def -and $def.RouteMetric -ge 4000 -and -not $hijack -and -not $badLan) {{ 'OK' }}",
-        if_idx
+        "$if = {}; $gw = '{}'; $nic = Get-NetIPInterface -InterfaceIndex $if -AddressFamily IPv4 -ErrorAction SilentlyContinue; $defs = @(Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue); $persist = @(Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -PolicyStore PersistentStore -ErrorAction SilentlyContinue); $hijack = Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/1','128.0.0.0/1' -ErrorAction SilentlyContinue; $badLan = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {{ $_.InterfaceIndex -ne $if }} | ForEach-Object {{ Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue }} | Where-Object {{ $_.WeakHostSend -eq 'Enabled' }}; $gwOk = (-not $gw) -or ($defs.Count -eq 1 -and $defs[0].NextHop -eq $gw); if ($nic -and $nic.InterfaceMetric -ge 4000 -and $defs.Count -eq 1 -and $defs[0].RouteMetric -ge 4000 -and $gwOk -and $persist.Count -eq 0 -and -not $hijack -and -not $badLan) {{ 'OK' }}",
+        if_idx, gw_filter
     ));
     matches!(out.as_deref(), Some("OK"))
 }
@@ -514,7 +526,7 @@ fn process_is_elevated() -> bool {
 /// Windows rejects every VPN-bound torrent socket (WSAENETUNREACH) → 0 peers.
 fn vpn_default_route(if_idx: u32) -> Option<String> {
     let out = hidden_ps(&format!(
-        "Get-NetRoute -InterfaceIndex {} -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object {{ \"$($_.NextHop) metric $($_.RouteMetric)\" }}",
+        "(Get-NetRoute -InterfaceIndex {} -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | ForEach-Object {{ \"$($_.NextHop) metric $($_.RouteMetric)\" }}) -join ', '",
         if_idx
     ))?;
     if out.is_empty() {
@@ -926,14 +938,7 @@ async fn split_tunnel_watchdog(
     // Upgrade legacy console-flashing powershell.exe task to windowless wscript.exe once.
     if tokio::task::spawn_blocking(split_task_uses_console).await.unwrap_or(false) {
         append_log("vpn", "Upgrading NightfeedSplitTunnel task to silent mode (one-time UAC prompt)");
-        let ip2 = ip.clone();
-        let log2 = log_p.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let gw = parse_gateway_from_log(&fs::read_to_string(&log2).unwrap_or_default());
-            apply_windows_split_tunnel(&ip2, gw.as_deref());
-            register_split_task_elevated();
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(register_split_task_elevated).await;
     }
 
     for secs in [1u64, 2, 5] {
@@ -941,18 +946,19 @@ async fn split_tunnel_watchdog(
         if !same_gen(&inner) {
             return;
         }
-        // Skip redundant task runs once route, metric, and LAN WeakHostSend are already set.
-        if tokio::task::spawn_blocking(move || split_tunnel_already_ok(if_idx))
+        // Skip redundant task runs once route, metric, and LAN WeakHostSend are already set
+        // (and no stale duplicate/persistent 0.0.0.0/0 routes exist on the VPN adapter).
+        let gw_now = parse_gateway_from_log(&fs::read_to_string(&log_p).unwrap_or_default());
+        let gw_check = gw_now.clone();
+        if tokio::task::spawn_blocking(move || split_tunnel_already_ok(if_idx, gw_check.as_deref()))
             .await
             .unwrap_or(false)
         {
             continue;
         }
         let ip2 = ip.clone();
-        let log2 = log_p.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let gw = parse_gateway_from_log(&fs::read_to_string(&log2).unwrap_or_default());
-            apply_windows_split_tunnel(&ip2, gw.as_deref());
+            apply_windows_split_tunnel(&ip2, gw_now.as_deref());
         })
         .await;
     }
