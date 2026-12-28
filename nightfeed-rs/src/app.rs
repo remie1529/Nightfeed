@@ -29,14 +29,135 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 const GOLD: Color32 = Color32::from_rgb(212, 160, 23);
+const GOLD_DIM: Color32 = Color32::from_rgb(166, 124, 15);
+const GOLD_SOFT: Color32 = Color32::from_rgb(36, 30, 16);
 const BG_MAIN: Color32 = Color32::from_rgb(18, 18, 18);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(14, 14, 14);
+const BG_SIDEBAR: Color32 = Color32::from_rgb(13, 13, 13);
 const BG_CARD: Color32 = Color32::from_rgb(26, 26, 26);
-const BORDER: Color32 = Color32::from_rgb(46, 46, 46);
-const TEXT_DIM: Color32 = Color32::from_rgb(155, 152, 145);
-const OK_GREEN: Color32 = Color32::from_rgb(111, 207, 151);
-const WARN_RED: Color32 = Color32::from_rgb(224, 108, 117);
-const INFO_BLUE: Color32 = Color32::from_rgb(122, 168, 224);
+const BG_HOVER: Color32 = Color32::from_rgb(34, 34, 34);
+const BG_TABLE_HEAD: Color32 = Color32::from_rgb(21, 21, 21);
+const BORDER: Color32 = Color32::from_rgb(42, 42, 42);
+const BORDER_STRONG: Color32 = Color32::from_rgb(58, 58, 58);
+const TEXT_MAIN: Color32 = Color32::from_rgb(232, 230, 227);
+const TEXT_DIM: Color32 = Color32::from_rgb(154, 150, 144);
+const TEXT_FAINT: Color32 = Color32::from_rgb(106, 102, 96);
+const OK_GREEN: Color32 = Color32::from_rgb(181, 212, 181);
+const WARN_RED: Color32 = Color32::from_rgb(224, 130, 130);
+const INFO_BLUE: Color32 = Color32::from_rgb(160, 184, 212);
+
+fn nf_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    let w = ui.available_width();
+    Frame::none()
+        .fill(BG_CARD)
+        .rounding(Rounding::same(8.0))
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .inner_margin(egui::Margin::symmetric(16.0, 14.0))
+        .show(ui, |ui| {
+            ui.set_width((w - 32.0).max(100.0));
+            ui.vertical(add_contents);
+        });
+}
+
+fn nf_section_card(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui)) {
+    let w = ui.available_width();
+    Frame::none()
+        .fill(BG_CARD)
+        .rounding(Rounding::same(8.0))
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .inner_margin(egui::Margin::symmetric(18.0, 14.0))
+        .show(ui, |ui| {
+            ui.set_width((w - 36.0).max(100.0));
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).size(11.5).strong().color(GOLD));
+                ui.add_space(6.0);
+                let rect = ui.available_rect_before_wrap();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left(), rect.top()),
+                        egui::pos2(rect.right(), rect.top()),
+                    ],
+                    Stroke::new(1.0_f32, BORDER),
+                );
+                ui.add_space(10.0);
+                add_contents(ui);
+            });
+        });
+}
+
+fn nf_field_label(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text.to_ascii_uppercase()).size(10.5).strong().color(TEXT_FAINT));
+}
+
+fn nf_badge(ui: &mut Ui, text: &str, kind: &str) {
+    let (fg, bg, border) = match kind {
+        "downloaded" | "approved" | "online" => (
+            Color32::from_rgb(181, 212, 181),
+            Color32::from_rgb(26, 36, 26),
+            Color32::from_rgb(61, 90, 61),
+        ),
+        "downloading" | "pending" | "library" | "gold" => (
+            Color32::from_rgb(212, 196, 138),
+            Color32::from_rgb(36, 31, 20),
+            Color32::from_rgb(90, 77, 42),
+        ),
+        "missing" | "denied" | "error" => (
+            Color32::from_rgb(212, 160, 160),
+            Color32::from_rgb(36, 26, 26),
+            Color32::from_rgb(90, 61, 61),
+        ),
+        "aired" | "info" => (
+            Color32::from_rgb(160, 184, 212),
+            Color32::from_rgb(26, 32, 36),
+            Color32::from_rgb(61, 77, 90),
+        ),
+        _ => (TEXT_DIM, Color32::from_rgb(26, 26, 26), BORDER_STRONG),
+    };
+    Frame::none()
+        .fill(bg)
+        .rounding(Rounding::same(12.0))
+        .stroke(Stroke::new(1.0_f32, border))
+        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text.to_ascii_uppercase())
+                    .size(10.0)
+                    .strong()
+                    .color(fg),
+            );
+        });
+}
+
+fn nf_primary_btn(ui: &mut Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(26, 20, 8)))
+            .fill(GOLD)
+            .stroke(Stroke::new(1.0_f32, GOLD))
+            .rounding(Rounding::same(6.0)),
+    )
+}
+
+fn nf_filter_pill(ui: &mut Ui, active: bool, label: &str) -> egui::Response {
+    let (fill, stroke, col) = if active {
+        (GOLD_SOFT, Stroke::new(1.0_f32, GOLD_DIM), GOLD)
+    } else {
+        (BG_CARD, Stroke::new(1.0_f32, BORDER), TEXT_DIM)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.5).color(col))
+            .fill(fill)
+            .stroke(stroke)
+            .rounding(Rounding::same(14.0)),
+    )
+}
+
+fn humanize_addon_key(key: &str) -> String {
+    match key {
+        "musicRoot" => "Music folder".into(),
+        "linkPlaylistAlbum" => "Link playlist as album".into(),
+        "clearAlbums" => "Clear album folder".into(),
+        other => other.to_string(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -1563,10 +1684,17 @@ impl NightfeedApp {
         });
     }
 
-    fn draw_poster(&mut self, ui: &mut Ui, url: Option<&str>, size: Vec2, wide: bool) {
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    fn draw_poster_rounded(
+        &mut self,
+        ui: &mut Ui,
+        url: Option<&str>,
+        size: Vec2,
+        wide: bool,
+        rounding: Rounding,
+    ) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
         let painter = ui.painter();
-        painter.rect_filled(rect, Rounding::same(4.0), Color32::from_rgb(16, 16, 16));
+        painter.rect_filled(rect, rounding, Color32::from_rgb(12, 12, 12));
         if let Some(u) = url.filter(|s| !s.trim().is_empty()) {
             if let Some(tex) = self.posters.get_or_request(ui.ctx(), u, wide) {
                 painter.image(
@@ -1575,78 +1703,150 @@ impl NightfeedApp {
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
-                painter.rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0_f32, BORDER));
-                return;
+                return resp;
             }
         }
-        painter.rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0_f32, BORDER));
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             if url.is_some() { "…" } else { "No art" },
             egui::FontId::proportional(12.0),
-            TEXT_DIM,
+            TEXT_FAINT,
+        );
+        resp
+    }
+
+    fn draw_poster(&mut self, ui: &mut Ui, url: Option<&str>, size: Vec2, wide: bool) {
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(12, 12, 12));
+        if let Some(u) = url.filter(|s| !s.trim().is_empty()) {
+            if let Some(tex) = self.posters.get_or_request(ui.ctx(), u, wide) {
+                painter.image(
+                    tex.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, BORDER));
+                return;
+            }
+        }
+        painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, BORDER));
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            if url.is_some() { "…" } else { "No art" },
+            egui::FontId::proportional(12.0),
+            TEXT_FAINT,
         );
     }
 
     fn render_sidebar(&mut self, ctx: &egui::Context) {
         let vpn_st = self.vpn.status();
         egui::SidePanel::left("nightfeed_nav")
-            .exact_width(204.0)
+            .exact_width(210.0)
+            .resizable(false)
             .frame(
                 Frame::none()
                     .fill(BG_SIDEBAR)
-                    .inner_margin(egui::Margin::symmetric(14.0, 18.0))
+                    .inner_margin(egui::Margin::symmetric(14.0, 20.0))
                     .stroke(Stroke::new(1.0_f32, BORDER)),
             )
             .show(ctx, |ui| {
-                ui.label(RichText::new("Nightfeed").size(22.0).strong().color(GOLD));
-                ui.label(RichText::new("NATIVE RUST BETA").size(10.0).color(TEXT_DIM));
-                ui.add_space(16.0);
+                // Brand header (matches Electron .brand)
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Nightfeed").size(22.0).strong().color(GOLD));
+                        ui.label(
+                            RichText::new("TV & MOVIES · RUST BETA")
+                                .size(10.0)
+                                .color(TEXT_FAINT),
+                        );
+                    });
+                });
+                ui.add_space(12.0);
+                let div_rect = ui.available_rect_before_wrap();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(div_rect.left(), div_rect.top()),
+                        egui::pos2(div_rect.right(), div_rect.top()),
+                    ],
+                    Stroke::new(1.0_f32, BORDER),
+                );
+                ui.add_space(12.0);
 
                 let active_dl = self.live_downloads.len();
+                let pending_req = self
+                    .data
+                    .telegram_requests
+                    .iter()
+                    .filter(|r| r.status == "pending")
+                    .count();
                 let items = [
-                    (Tab::Library, format!("Library ({})", self.data.shows.len())),
-                    (Tab::Calendar, "Calendar".into()),
-                    (Tab::Movies, format!("Movies ({})", self.data.movies.len())),
-                    (Tab::Downloads, format!("Downloads ({})", active_dl)),
-                    (
-                        Tab::Requests,
-                        format!("Requests ({})", self.data.telegram_requests.len()),
-                    ),
-                    (
-                        Tab::Addons,
-                        format!("Addons ({})", self.installed_addons.len()),
-                    ),
-                    (
-                        Tab::LiveTv,
-                        format!("Live TV ({})", self.data.live_tv_lineup.len()),
-                    ),
-                    (Tab::Settings, "Settings".into()),
-                    (Tab::Logs, "Logs".into()),
+                    (Tab::Library, "Library".to_string(), Some(self.data.shows.len())),
+                    (Tab::Calendar, "Calendar".to_string(), None),
+                    (Tab::Movies, "Movies".to_string(), Some(self.data.movies.len())),
+                    (Tab::Downloads, "Downloads".to_string(), (active_dl > 0).then_some(active_dl)),
+                    (Tab::Requests, "Requests".to_string(), (pending_req > 0).then_some(pending_req)),
+                    (Tab::Addons, "Addons".to_string(), None),
+                    (Tab::LiveTv, "Live TV".to_string(), None),
+                    (Tab::Settings, "Settings".to_string(), None),
+                    (Tab::Logs, "Logs".to_string(), None),
                 ];
 
-                for (tab, label) in items {
+                for (tab, label, badge_num) in items {
                     let active = self.tab == tab;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), egui::Sense::click());
+                    let hovered = resp.hovered();
                     let fill = if active {
-                        Color32::from_rgb(42, 35, 18)
+                        GOLD_SOFT
+                    } else if hovered {
+                        BG_HOVER
                     } else {
                         Color32::TRANSPARENT
                     };
+                    if fill != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
+                    }
+                    if active {
+                        // Subtle left gold indicator bar
+                        let bar = egui::Rect::from_min_size(
+                            egui::pos2(rect.left(), rect.top() + 6.0),
+                            Vec2::new(3.0, rect.height() - 12.0),
+                        );
+                        ui.painter().rect_filled(bar, Rounding::same(2.0), GOLD);
+                    }
                     let text_col = if active {
                         GOLD
+                    } else if hovered {
+                        TEXT_MAIN
                     } else {
-                        Color32::from_rgb(225, 223, 218)
+                        TEXT_DIM
                     };
-                    let btn = egui::Button::new(RichText::new(label).size(14.0).color(text_col))
-                        .fill(fill)
-                        .stroke(if active {
-                            Stroke::new(1.0_f32, Color32::from_rgb(95, 74, 24))
-                        } else {
-                            Stroke::NONE
-                        })
-                        .min_size(Vec2::new(174.0, 32.0));
-                    if ui.add(btn).clicked() {
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 12.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &label,
+                        egui::FontId::proportional(14.0),
+                        text_col,
+                    );
+                    if let Some(n) = badge_num {
+                        ui.painter().text(
+                            egui::pos2(rect.right() - 10.0, rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            n.to_string(),
+                            egui::FontId::proportional(11.5),
+                            if active { GOLD } else { TEXT_FAINT },
+                        );
+                    }
+                    if hovered {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
                         self.tab = tab;
                         if tab == Tab::Logs {
                             let (p, t) = read_latest_log_tail(400);
@@ -1657,39 +1857,67 @@ impl NightfeedApp {
                             self.addon_settings_cache = addons::read_addon_settings();
                         }
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                 }
 
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.label(
-                        RichText::new(format!("v{} · pure Rust", APP_VERSION))
+                        RichText::new(format!("v{} · local library", APP_VERSION))
                             .size(11.0)
-                            .color(TEXT_DIM),
+                            .color(TEXT_FAINT),
                     );
-                    let (vpn_lbl, vpn_col) = match vpn_st.state {
+                    ui.add_space(4.0);
+                    let (vpn_lbl, vpn_col, vpn_bg) = match vpn_st.state {
                         VpnConnectionState::Connected => (
                             format!(
-                                "VPN: {}",
+                                "● VPN {}",
                                 vpn_st.bind_address.as_deref().unwrap_or("Connected")
                             ),
                             OK_GREEN,
+                            Color32::from_rgb(22, 34, 24),
                         ),
-                        VpnConnectionState::Connecting => ("VPN: Connecting…".into(), GOLD),
-                        VpnConnectionState::Error => ("VPN: Error".into(), WARN_RED),
+                        VpnConnectionState::Connecting => {
+                            ("● VPN Connecting…".into(), GOLD, GOLD_SOFT)
+                        }
+                        VpnConnectionState::Error => {
+                            ("● VPN Error".into(), WARN_RED, Color32::from_rgb(38, 22, 22))
+                        }
                         VpnConnectionState::Disconnected => {
                             if vpn_st.kill_switch {
-                                ("VPN: Kill switch ON".into(), WARN_RED)
+                                (
+                                    "● VPN Kill switch ON".into(),
+                                    WARN_RED,
+                                    Color32::from_rgb(38, 22, 22),
+                                )
                             } else {
-                                ("VPN: Off".into(), TEXT_DIM)
+                                ("○ VPN Off".into(), TEXT_DIM, BG_CARD)
                             }
                         }
                     };
-                    if ui.button(RichText::new(vpn_lbl).size(11.0).color(vpn_col)).clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(vpn_lbl).size(11.5).color(vpn_col))
+                                .fill(vpn_bg)
+                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .min_size(Vec2::new(ui.available_width(), 28.0)),
+                        )
+                        .clicked()
+                    {
                         self.tab = Tab::Settings;
                     }
                     if let Some(ref info) = self.update_available {
+                        ui.add_space(4.0);
                         if ui
-                            .button(RichText::new(format!("Update v{} ready", info.version)).color(GOLD))
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("Update v{} ready", info.version))
+                                        .size(11.5)
+                                        .color(GOLD),
+                                )
+                                .fill(GOLD_SOFT)
+                                .stroke(Stroke::new(1.0_f32, GOLD_DIM))
+                                .min_size(Vec2::new(ui.available_width(), 28.0)),
+                            )
                             .clicked()
                         {
                             self.tab = Tab::Settings;
@@ -1697,11 +1925,17 @@ impl NightfeedApp {
                     }
                     if let Some(ref ovpn_info) = self.ovpn_available {
                         if vpn_st.openvpn_found {
+                            ui.add_space(4.0);
                             if ui
-                                .button(
-                                    RichText::new(format!("OpenVPN v{} available", ovpn_info.version))
-                                        .size(11.0)
-                                        .color(GOLD),
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("OpenVPN v{} available", ovpn_info.version))
+                                            .size(11.0)
+                                            .color(GOLD),
+                                    )
+                                    .fill(GOLD_SOFT)
+                                    .stroke(Stroke::new(1.0_f32, GOLD_DIM))
+                                    .min_size(Vec2::new(ui.available_width(), 26.0)),
                                 )
                                 .clicked()
                             {
@@ -1873,10 +2107,26 @@ impl NightfeedApp {
         }
 
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("TV Library").size(24.0).strong());
+            ui.vertical(|ui| {
+                ui.heading(RichText::new("TV Library").size(24.0).strong());
+                ui.label(
+                    RichText::new(format!("{} shows tracked", self.data.shows.len()))
+                        .size(13.0)
+                        .color(TEXT_DIM),
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add_enabled(!self.hunting, egui::Button::new(if self.hunting { "Hunting…" } else { "Auto-hunt" }))
+                    .add_enabled(
+                        !self.hunting,
+                        egui::Button::new(
+                            RichText::new(if self.hunting { "Hunting…" } else { "Auto-hunt" })
+                                .strong()
+                                .color(Color32::from_rgb(26, 20, 8)),
+                        )
+                        .fill(GOLD)
+                        .stroke(Stroke::new(1.0_f32, GOLD)),
+                    )
                     .clicked()
                 {
                     let ctx = ui.ctx().clone();
@@ -1896,100 +2146,115 @@ impl NightfeedApp {
                 }
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(12.0);
 
-        Frame::none()
-            .fill(BG_CARD)
-            .rounding(Rounding::same(6.0))
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Add show (TVMaze):");
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.tv_search_input)
-                            .hint_text("Search TVMaze shows…")
-                            .desired_width(280.0),
-                    );
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui
-                        .button(if self.tv_searching { "Searching…" } else { "Search" })
-                        .clicked()
-                        || enter)
-                        && !self.tv_searching
-                    {
-                        let ctx = ui.ctx().clone();
-                        self.start_tv_search(&ctx);
-                    }
-                    if !self.tv_search_results.is_empty() && ui.button("Clear").clicked() {
-                        self.tv_search_results.clear();
-                    }
-                });
+        let mut tv_do_search = false;
+        let mut tv_clear_results = false;
+        let mut tv_open_id: Option<i64> = None;
+        let mut tv_add_id: Option<i64> = None;
 
-                if !self.tv_search_results.is_empty() {
-                    ui.add_space(6.0);
-                    let results = self.tv_search_results.clone();
-                    ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        for r in results {
-                            let tracked = self.data.shows.iter().any(|s| s.tmdb_id == r.id);
-                            ui.horizontal(|ui| {
-                                self.draw_poster(
-                                    ui,
-                                    r.poster_url.as_deref(),
-                                    Vec2::new(36.0, 54.0),
-                                    false,
-                                );
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new(&r.name).strong());
-                                    let meta = format!(
-                                        "{}{}",
-                                        r.first_air_date.as_deref().unwrap_or("—"),
-                                        if r.status.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(" · {}", r.status)
-                                        }
-                                    );
-                                    ui.label(RichText::new(meta).size(11.0).color(TEXT_DIM));
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if tracked {
-                                        if ui.button("Open").clicked() {
-                                            self.selected_show_id = Some(r.id);
-                                        }
-                                    } else if ui.button("+ Add").clicked() {
-                                        let ctx = ui.ctx().clone();
-                                        self.fetch_show(&ctx, r.id, true);
-                                        self.tv_search_results.clear();
-                                    }
-                                });
-                            });
-                            ui.separator();
-                        }
-                    });
+        nf_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Add show").strong().color(TEXT_MAIN));
+                let input_w = (ui.available_width() - 180.0).max(200.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.tv_search_input)
+                        .hint_text("Search TVMaze shows…")
+                        .desired_width(input_w),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (nf_primary_btn(ui, if self.tv_searching { "Searching…" } else { "Search" })
+                    .clicked()
+                    || enter)
+                    && !self.tv_searching
+                {
+                    tv_do_search = true;
+                }
+                if !self.tv_search_results.is_empty() && ui.button("Clear").clicked() {
+                    tv_clear_results = true;
                 }
             });
 
-        ui.add_space(10.0);
+            if !self.tv_search_results.is_empty() {
+                ui.add_space(10.0);
+                let results = self.tv_search_results.clone();
+                ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    for r in results {
+                        let tracked = self.data.shows.iter().any(|s| s.tmdb_id == r.id);
+                        ui.horizontal(|ui| {
+                            self.draw_poster(
+                                ui,
+                                r.poster_url.as_deref(),
+                                Vec2::new(40.0, 60.0),
+                                false,
+                            );
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&r.name).strong().size(14.0));
+                                let meta = format!(
+                                    "{}{}",
+                                    r.first_air_date.as_deref().unwrap_or("—"),
+                                    if r.status.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" · {}", r.status)
+                                    }
+                                );
+                                ui.label(RichText::new(meta).size(12.0).color(TEXT_DIM));
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if tracked {
+                                    if ui.button("Open").clicked() {
+                                        tv_open_id = Some(r.id);
+                                    }
+                                } else if nf_primary_btn(ui, "+ Add").clicked() {
+                                    tv_add_id = Some(r.id);
+                                }
+                            });
+                        });
+                        ui.separator();
+                    }
+                });
+            }
+        });
+
+        if tv_do_search {
+            let ctx = ui.ctx().clone();
+            self.start_tv_search(&ctx);
+        }
+        if tv_clear_results {
+            self.tv_search_results.clear();
+        }
+        if let Some(id) = tv_open_id {
+            self.selected_show_id = Some(id);
+        }
+        if let Some(id) = tv_add_id {
+            let ctx = ui.ctx().clone();
+            self.fetch_show(&ctx, id, true);
+            self.tv_search_results.clear();
+        }
+
+        ui.add_space(12.0);
 
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.lib_query)
                     .hint_text("Filter library…")
-                    .desired_width(220.0),
+                    .desired_width(260.0),
             );
+            ui.add_space(6.0);
             for (f, lbl) in [
                 (LibraryFilter::All, "All"),
                 (LibraryFilter::Missing, "Missing"),
                 (LibraryFilter::Downloaded, "Downloaded"),
                 (LibraryFilter::Paused, "Paused"),
             ] {
-                if ui.selectable_label(self.lib_filter == f, lbl).clicked() {
+                if nf_filter_pill(ui, self.lib_filter == f, lbl).clicked() {
                     self.lib_filter = f;
                 }
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         let q = self.lib_query.trim().to_ascii_lowercase();
         let filtered: Vec<Show> = self
@@ -2011,60 +2276,100 @@ impl NightfeedApp {
             .collect();
 
         if filtered.is_empty() {
-            ui.label(RichText::new("No matching shows in your library.").color(TEXT_DIM));
+            nf_card(ui, |ui| {
+                ui.label(RichText::new("No matching shows in your library.").color(TEXT_DIM));
+            });
             return;
         }
 
-        let card_w = 156.0_f32;
+        let card_w = 158.0_f32;
+        let poster_h = 234.0_f32;
         let gap = 14.0_f32;
-        let cols = ((ui.available_width() + gap) / (card_w + gap)).floor().max(1.0) as usize;
+        let avail = (ui.available_width() - 12.0).max(card_w);
+        let cols = ((avail + gap) / (card_w + gap)).floor().max(1.0) as usize;
 
         ScrollArea::vertical().show(ui, |ui| {
             for row in filtered.chunks(cols) {
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
                     for show in row {
-                        let resp = Frame::none()
+                        let frame_resp = Frame::none()
                             .fill(BG_CARD)
-                            .rounding(Rounding::same(6.0))
+                            .rounding(Rounding::same(8.0))
                             .stroke(Stroke::new(1.0_f32, BORDER))
-                            .inner_margin(8.0)
+                            .inner_margin(0.0)
                             .show(ui, |ui| {
-                                ui.set_width(card_w - 16.0);
-                                self.draw_poster(
-                                    ui,
-                                    show.poster_path.as_deref(),
-                                    Vec2::new(140.0, 210.0),
-                                    false,
-                                );
-                                ui.add_space(6.0);
-                                ui.add(
-                                    egui::Label::new(RichText::new(&show.name).strong().size(13.0))
-                                        .truncate(),
-                                );
-                                let missing = show.missing_count();
-                                let sub = if show.monitored == Some(false) {
-                                    RichText::new("Paused").size(11.0).color(TEXT_DIM)
-                                } else if missing > 0 {
-                                    RichText::new(format!("{} missing", missing))
-                                        .size(11.0)
-                                        .color(WARN_RED)
-                                } else {
-                                    RichText::new(format!("{} episodes", show.downloaded_count()))
-                                        .size(11.0)
-                                        .color(OK_GREEN)
-                                };
-                                ui.label(sub);
-                            })
-                            .response
-                            .interact(egui::Sense::click());
-                        if resp.clicked() {
+                                ui.set_width(card_w);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    let p_resp = self.draw_poster_rounded(
+                                        ui,
+                                        show.poster_path.as_deref(),
+                                        Vec2::new(card_w, poster_h),
+                                        false,
+                                        Rounding {
+                                            nw: 8.0,
+                                            ne: 8.0,
+                                            sw: 0.0,
+                                            se: 0.0,
+                                        },
+                                    );
+                                    Frame::none()
+                                        .inner_margin(egui::Margin::symmetric(10.0, 9.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(card_w - 20.0);
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 5.0;
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&show.name)
+                                                            .strong()
+                                                            .size(13.5)
+                                                            .color(TEXT_MAIN),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                let missing = show.missing_count();
+                                                if show.monitored == Some(false) {
+                                                    nf_badge(ui, "Paused", "ignored");
+                                                } else if missing > 0 {
+                                                    nf_badge(
+                                                        ui,
+                                                        &format!("{} missing", missing),
+                                                        "missing",
+                                                    );
+                                                } else {
+                                                    nf_badge(
+                                                        ui,
+                                                        &format!("{} eps", show.downloaded_count()),
+                                                        "downloaded",
+                                                    );
+                                                }
+                                            });
+                                        });
+                                    p_resp
+                                })
+                                .inner
+                            });
+                        let card_rect = frame_resp.response.rect;
+                        let clicked = frame_resp.inner.clicked()
+                            || frame_resp.response.interact(egui::Sense::click()).clicked();
+                        let hovered = frame_resp.inner.hovered() || frame_resp.response.hovered();
+                        if hovered {
+                            ui.painter().rect_stroke(
+                                card_rect,
+                                Rounding::same(8.0),
+                                Stroke::new(1.5_f32, GOLD_DIM),
+                            );
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if clicked {
                             self.selected_show_id = Some(show.tmdb_id);
                             self.selected_season = show.seasons.last().map(|s| s.season_number);
                         }
-                        ui.add_space(6.0);
                     }
                 });
-                ui.add_space(10.0);
+                ui.add_space(14.0);
             }
         });
     }
@@ -2267,10 +2572,26 @@ impl NightfeedApp {
         }
 
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("Movies").size(24.0).strong());
+            ui.vertical(|ui| {
+                ui.heading(RichText::new("Movies").size(24.0).strong());
+                ui.label(
+                    RichText::new(format!("{} movies tracked", self.data.movies.len()))
+                        .size(13.0)
+                        .color(TEXT_DIM),
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add_enabled(!self.hunting, egui::Button::new(if self.hunting { "Hunting…" } else { "Auto-hunt" }))
+                    .add_enabled(
+                        !self.hunting,
+                        egui::Button::new(
+                            RichText::new(if self.hunting { "Hunting…" } else { "Auto-hunt" })
+                                .strong()
+                                .color(Color32::from_rgb(26, 20, 8)),
+                        )
+                        .fill(GOLD)
+                        .stroke(Stroke::new(1.0_f32, GOLD)),
+                    )
                     .clicked()
                 {
                     let ctx = ui.ctx().clone();
@@ -2278,108 +2599,123 @@ impl NightfeedApp {
                 }
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(12.0);
 
-        Frame::none()
-            .fill(BG_CARD)
-            .rounding(Rounding::same(6.0))
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Add movie (IMDb):");
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.movie_search_input)
-                            .hint_text("Search IMDb movies…")
-                            .desired_width(280.0),
-                    );
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui
-                        .button(if self.movie_searching { "Searching…" } else { "Search" })
-                        .clicked()
-                        || enter)
-                        && !self.movie_searching
-                    {
-                        let ctx = ui.ctx().clone();
-                        self.start_movie_search(&ctx);
-                    }
-                    if !self.movie_search_results.is_empty() && ui.button("Clear").clicked() {
-                        self.movie_search_results.clear();
-                    }
-                });
+        let mut mv_do_search = false;
+        let mut mv_clear = false;
+        let mut mv_open_id: Option<i64> = None;
+        let mut mv_add: Option<MovieSearchResult> = None;
 
-                if !self.movie_search_results.is_empty() {
-                    ui.add_space(6.0);
-                    let results = self.movie_search_results.clone();
-                    ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        for r in results {
-                            let tracked = self.data.movies.iter().any(|m| m.tmdb_id == r.id);
-                            ui.horizontal(|ui| {
-                                self.draw_poster(
-                                    ui,
-                                    r.poster_url.as_deref(),
-                                    Vec2::new(36.0, 54.0),
-                                    false,
-                                );
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new(&r.title).strong());
-                                    let meta = format!(
-                                        "{}{}",
-                                        r.release_year
-                                            .map(|y| y.to_string())
-                                            .unwrap_or_else(|| "—".into()),
-                                        if r.overview.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(" · {}", r.overview)
-                                        }
-                                    );
-                                    ui.label(RichText::new(meta).size(11.0).color(TEXT_DIM));
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if tracked {
-                                        if ui.button("Open").clicked() {
-                                            self.selected_movie_id = Some(r.id);
-                                        }
-                                    } else if ui.button("+ Add").clicked() {
-                                        let ctx = ui.ctx().clone();
-                                        self.fetch_movie(
-                                            &ctx,
-                                            r.id,
-                                            Some(r.title.clone()),
-                                            r.poster_url.clone(),
-                                            r.release_year,
-                                            true,
-                                        );
-                                        self.movie_search_results.clear();
-                                    }
-                                });
-                            });
-                            ui.separator();
-                        }
-                    });
+        nf_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Add movie").strong().color(TEXT_MAIN));
+                let input_w = (ui.available_width() - 190.0).max(200.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.movie_search_input)
+                        .hint_text("Search IMDb movies…")
+                        .desired_width(input_w),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (nf_primary_btn(ui, if self.movie_searching { "Searching…" } else { "Search" })
+                    .clicked()
+                    || enter)
+                    && !self.movie_searching
+                {
+                    mv_do_search = true;
+                }
+                if !self.movie_search_results.is_empty() && ui.button("Clear").clicked() {
+                    mv_clear = true;
                 }
             });
 
-        ui.add_space(10.0);
+            if !self.movie_search_results.is_empty() {
+                ui.add_space(10.0);
+                let results = self.movie_search_results.clone();
+                ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    for r in results {
+                        let tracked = self.data.movies.iter().any(|m| m.tmdb_id == r.id);
+                        ui.horizontal(|ui| {
+                            self.draw_poster(
+                                ui,
+                                r.poster_url.as_deref(),
+                                Vec2::new(40.0, 60.0),
+                                false,
+                            );
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&r.title).strong().size(14.0));
+                                let meta = format!(
+                                    "{}{}",
+                                    r.release_year
+                                        .map(|y| y.to_string())
+                                        .unwrap_or_else(|| "—".into()),
+                                    if r.overview.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" · {}", r.overview)
+                                    }
+                                );
+                                ui.label(RichText::new(meta).size(12.0).color(TEXT_DIM));
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if tracked {
+                                    if ui.button("Open").clicked() {
+                                        mv_open_id = Some(r.id);
+                                    }
+                                } else if nf_primary_btn(ui, "+ Add").clicked() {
+                                    mv_add = Some(r.clone());
+                                }
+                            });
+                        });
+                        ui.separator();
+                    }
+                });
+            }
+        });
+
+        if mv_do_search {
+            let ctx = ui.ctx().clone();
+            self.start_movie_search(&ctx);
+        }
+        if mv_clear {
+            self.movie_search_results.clear();
+        }
+        if let Some(id) = mv_open_id {
+            self.selected_movie_id = Some(id);
+        }
+        if let Some(r) = mv_add {
+            let ctx = ui.ctx().clone();
+            self.fetch_movie(
+                &ctx,
+                r.id,
+                Some(r.title),
+                r.poster_url,
+                r.release_year,
+                true,
+            );
+            self.movie_search_results.clear();
+        }
+
+        ui.add_space(12.0);
 
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.movie_query)
                     .hint_text("Filter movies…")
-                    .desired_width(220.0),
+                    .desired_width(260.0),
             );
+            ui.add_space(6.0);
             for (f, lbl) in [
                 (MovieFilter::All, "All"),
                 (MovieFilter::Missing, "Missing"),
                 (MovieFilter::Downloaded, "Downloaded"),
             ] {
-                if ui.selectable_label(self.movie_filter == f, lbl).clicked() {
+                if nf_filter_pill(ui, self.movie_filter == f, lbl).clicked() {
                     self.movie_filter = f;
                 }
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         let q = self.movie_query.trim().to_ascii_lowercase();
         let filtered: Vec<Movie> = self
@@ -2400,68 +2736,101 @@ impl NightfeedApp {
             .collect();
 
         if filtered.is_empty() {
-            ui.label(RichText::new("No matching movies in your library.").color(TEXT_DIM));
+            nf_card(ui, |ui| {
+                ui.label(RichText::new("No matching movies in your library.").color(TEXT_DIM));
+            });
             return;
         }
 
-        let card_w = 156.0_f32;
+        let card_w = 158.0_f32;
+        let poster_h = 234.0_f32;
         let gap = 14.0_f32;
-        let cols = ((ui.available_width() + gap) / (card_w + gap)).floor().max(1.0) as usize;
+        let avail = (ui.available_width() - 12.0).max(card_w);
+        let cols = ((avail + gap) / (card_w + gap)).floor().max(1.0) as usize;
 
         ScrollArea::vertical().show(ui, |ui| {
             for row in filtered.chunks(cols) {
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
                     for movie in row {
-                        let resp = Frame::none()
+                        let is_dl = self.engine.has_movie_activity(movie.tmdb_id);
+                        let status = if is_dl {
+                            "downloading"
+                        } else if movie.status.is_empty() {
+                            "missing"
+                        } else {
+                            movie.status.as_str()
+                        };
+                        let frame_resp = Frame::none()
                             .fill(BG_CARD)
-                            .rounding(Rounding::same(6.0))
+                            .rounding(Rounding::same(8.0))
                             .stroke(Stroke::new(1.0_f32, BORDER))
-                            .inner_margin(8.0)
+                            .inner_margin(0.0)
                             .show(ui, |ui| {
-                                ui.set_width(card_w - 16.0);
-                                self.draw_poster(
-                                    ui,
-                                    movie.poster_path.as_deref(),
-                                    Vec2::new(140.0, 210.0),
-                                    false,
-                                );
-                                ui.add_space(6.0);
-                                ui.add(
-                                    egui::Label::new(RichText::new(&movie.title).strong().size(13.0))
-                                        .truncate(),
-                                );
-                                let is_dl = self.engine.has_movie_activity(movie.tmdb_id);
-                                let status = if is_dl {
-                                    "downloading"
-                                } else if movie.status.is_empty() {
-                                    "missing"
-                                } else {
-                                    movie.status.as_str()
-                                };
-                                let sub = format!(
-                                    "{} · {}",
-                                    movie
-                                        .release_year
-                                        .map(|y| y.to_string())
-                                        .unwrap_or_else(|| "—".into()),
-                                    status
-                                );
-                                let col = match status {
-                                    "downloaded" => OK_GREEN,
-                                    "downloading" => GOLD,
-                                    _ => TEXT_DIM,
-                                };
-                                ui.label(RichText::new(sub).size(11.0).color(col));
-                            })
-                            .response
-                            .interact(egui::Sense::click());
-                        if resp.clicked() {
+                                ui.set_width(card_w);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    let p_resp = self.draw_poster_rounded(
+                                        ui,
+                                        movie.poster_path.as_deref(),
+                                        Vec2::new(card_w, poster_h),
+                                        false,
+                                        Rounding {
+                                            nw: 8.0,
+                                            ne: 8.0,
+                                            sw: 0.0,
+                                            se: 0.0,
+                                        },
+                                    );
+                                    Frame::none()
+                                        .inner_margin(egui::Margin::symmetric(10.0, 9.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(card_w - 20.0);
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 5.0;
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&movie.title)
+                                                            .strong()
+                                                            .size(13.5)
+                                                            .color(TEXT_MAIN),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    if let Some(yr) = movie.release_year {
+                                                        ui.label(
+                                                            RichText::new(yr.to_string())
+                                                                .size(11.5)
+                                                                .color(TEXT_FAINT),
+                                                        );
+                                                    }
+                                                    nf_badge(ui, status, status);
+                                                });
+                                            });
+                                        });
+                                    p_resp
+                                })
+                                .inner
+                            });
+                        let card_rect = frame_resp.response.rect;
+                        let clicked = frame_resp.inner.clicked()
+                            || frame_resp.response.interact(egui::Sense::click()).clicked();
+                        let hovered = frame_resp.inner.hovered() || frame_resp.response.hovered();
+                        if hovered {
+                            ui.painter().rect_stroke(
+                                card_rect,
+                                Rounding::same(8.0),
+                                Stroke::new(1.5_f32, GOLD_DIM),
+                            );
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if clicked {
                             self.selected_movie_id = Some(movie.tmdb_id);
                         }
-                        ui.add_space(6.0);
                     }
                 });
-                ui.add_space(10.0);
+                ui.add_space(14.0);
             }
         });
     }
@@ -2585,12 +2954,25 @@ impl NightfeedApp {
     fn render_downloads(&mut self, ui: &mut Ui) {
         let vpn_st = self.vpn.status();
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("Downloads").size(24.0).strong());
+            ui.vertical(|ui| {
+                ui.heading(RichText::new("Downloads").size(24.0).strong());
+                ui.label(
+                    RichText::new(format!("{} active transfer(s)", self.live_downloads.len()))
+                        .size(13.0)
+                        .color(TEXT_DIM),
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add_enabled(
                         !self.hunting,
-                        egui::Button::new(if self.hunting { "Hunting…" } else { "Run Auto-Hunt" }),
+                        egui::Button::new(
+                            RichText::new(if self.hunting { "Hunting…" } else { "Run Auto-Hunt" })
+                                .strong()
+                                .color(Color32::from_rgb(26, 20, 8)),
+                        )
+                        .fill(GOLD)
+                        .stroke(Stroke::new(1.0_f32, GOLD)),
                     )
                     .clicked()
                 {
@@ -2599,89 +2981,93 @@ impl NightfeedApp {
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(12.0);
 
         if vpn_st.kill_switch {
+            let w = ui.available_width();
             Frame::none()
-                .fill(Color32::from_rgb(56, 26, 26))
-                .rounding(Rounding::same(6.0))
-                .stroke(Stroke::new(1.0_f32, WARN_RED))
-                .inner_margin(10.0)
+                .fill(Color32::from_rgb(42, 18, 18))
+                .rounding(Rounding::same(8.0))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(122, 48, 48)))
+                .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                 .show(ui, |ui| {
+                    ui.set_width((w - 32.0).max(100.0));
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(
                                 "VPN kill switch is ON — torrents are paused until OpenVPN connects.",
                             )
+                            .strong()
                             .color(WARN_RED),
                         );
-                        if ui.button("Connect VPN").clicked() {
-                            self.vpn.connect(self.data.settings.clone());
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if nf_primary_btn(ui, "Connect VPN").clicked() {
+                                self.vpn.connect(self.data.settings.clone());
+                            }
+                        });
                     });
                 });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
         }
 
         if self.live_downloads.is_empty() {
-            ui.label(
-                RichText::new(
-                    "No active downloads. Open any Show or Movie to Search / Download best, or click Run Auto-Hunt.",
-                )
-                .color(TEXT_DIM),
-            );
+            nf_card(ui, |ui| {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("No active downloads").size(16.0).strong().color(TEXT_MAIN));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Open any TV Show or Movie to Search or Download best, or click Run Auto-Hunt above.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                });
+                ui.add_space(24.0);
+            });
             return;
         }
 
         let items = self.live_downloads.clone();
         ScrollArea::vertical().show(ui, |ui| {
             for d in items {
-                Frame::none()
-                    .fill(BG_CARD)
-                    .rounding(Rounding::same(6.0))
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .inner_margin(10.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&d.name).strong());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button(RichText::new("Cancel").color(WARN_RED)).clicked() {
-                                    self.engine.cancel(&d.id);
-                                }
-                                if d.status == "paused" {
-                                    if ui.small_button("Resume").clicked() {
-                                        if self.ensure_vpn_allows_torrents() {
-                                            self.engine.resume(&d.id);
-                                        }
+                nf_card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&d.name).strong().size(14.5));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(RichText::new("Cancel").color(WARN_RED)).clicked() {
+                                self.engine.cancel(&d.id);
+                            }
+                            if d.status == "paused" {
+                                if ui.button("Resume").clicked() {
+                                    if self.ensure_vpn_allows_torrents() {
+                                        self.engine.resume(&d.id);
                                     }
-                                } else if d.status == "downloading" && ui.small_button("Pause").clicked() {
-                                    self.engine.pause(&d.id);
                                 }
-                                let col = match d.status.as_str() {
-                                    "downloading" => OK_GREEN,
-                                    "metadata" => GOLD,
-                                    "error" => WARN_RED,
-                                    _ => TEXT_DIM,
-                                };
-                                ui.label(RichText::new(&d.status).color(col));
-                            });
+                            } else if d.status == "downloading" && ui.button("Pause").clicked() {
+                                self.engine.pause(&d.id);
+                            }
+                            nf_badge(ui, &d.status, &d.status);
                         });
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::ProgressBar::new(d.progress as f32)
-                                .text(format!(
-                                    "{:.1}% · ↓ {} · ↑ {} · {} peer(s)",
-                                    d.progress * 100.0,
-                                    fmt_speed(d.download_speed),
-                                    fmt_speed(d.upload_speed),
-                                    d.num_peers
-                                )),
-                        );
-                        if let Some(ref err) = d.error {
-                            ui.label(RichText::new(err).size(11.0).color(WARN_RED));
-                        }
                     });
-                ui.add_space(6.0);
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::ProgressBar::new(d.progress as f32)
+                            .fill(GOLD)
+                            .text(format!(
+                                "{:.1}% · Down {} · Up {} · {} peer(s)",
+                                d.progress * 100.0,
+                                fmt_speed(d.download_speed),
+                                fmt_speed(d.upload_speed),
+                                d.num_peers
+                            )),
+                    );
+                    if let Some(ref err) = d.error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err).size(12.0).color(WARN_RED));
+                    }
+                });
+                ui.add_space(8.0);
             }
         });
     }
@@ -2693,90 +3079,185 @@ impl NightfeedApp {
             today - Duration::days(days_from_mon) + Duration::weeks(self.calendar_week_offset);
         let week_end = week_start + Duration::days(6);
 
+        // Pre-collect episodes by day index (0..7)
+        let mut by_day: Vec<Vec<(i64, String, i32, i32, String, String)>> = vec![Vec::new(); 7];
+        let mut total_eps = 0usize;
+        for offset in 0..7 {
+            let day_str = (week_start + Duration::days(offset as i64))
+                .format("%Y-%m-%d")
+                .to_string();
+            for show in &self.data.shows {
+                for season in &show.seasons {
+                    for ep in &season.episodes {
+                        if ep.air_date.as_deref() == Some(day_str.as_str()) {
+                            total_eps += 1;
+                            by_day[offset].push((
+                                show.tmdb_id,
+                                show.name.clone(),
+                                ep.season_number,
+                                ep.episode_number,
+                                ep.name.clone(),
+                                ep.status.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("Calendar").size(24.0).strong());
-            ui.add_space(12.0);
-            if ui.button("← Prev").clicked() {
-                self.calendar_week_offset -= 1;
-            }
-            if ui.button("Today").clicked() {
-                self.calendar_week_offset = 0;
-            }
-            if ui.button("Next →").clicked() {
-                self.calendar_week_offset += 1;
-            }
-            ui.label(
-                RichText::new(format!(
-                    "{} – {}",
-                    week_start.format("%b %d"),
-                    week_end.format("%b %d, %Y")
-                ))
-                .color(TEXT_DIM),
-            );
+            ui.vertical(|ui| {
+                ui.heading(RichText::new("Calendar").size(24.0).strong());
+                ui.label(
+                    RichText::new(format!(
+                        "{} – {} · {} episode{}",
+                        week_start.format("%b %d"),
+                        week_end.format("%b %d, %Y"),
+                        total_eps,
+                        if total_eps == 1 { "" } else { "s" }
+                    ))
+                    .size(13.0)
+                    .color(TEXT_DIM),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Next >").clicked() {
+                    self.calendar_week_offset += 1;
+                }
+                let is_this_week = self.calendar_week_offset == 0;
+                if is_this_week {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new(
+                            RichText::new("This week")
+                                .strong()
+                                .color(Color32::from_rgb(26, 20, 8)),
+                        )
+                        .fill(GOLD),
+                    );
+                } else if ui.button("This week").clicked() {
+                    self.calendar_week_offset = 0;
+                }
+                if ui.button("< Previous").clicked() {
+                    self.calendar_week_offset -= 1;
+                }
+            });
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         let mut open_show: Option<(i64, i32)> = None;
-        let col_w = ((ui.available_width() - 48.0) / 7.0).max(120.0);
+        let min_h = (ui.available_height() - 16.0).max(420.0);
 
         ScrollArea::vertical().show(ui, |ui| {
-            ui.horizontal_top(|ui| {
+            ui.columns(7, |cols| {
                 for offset in 0..7 {
-                    let day = week_start + Duration::days(offset);
-                    let day_str = day.format("%Y-%m-%d").to_string();
+                    let day = week_start + Duration::days(offset as i64);
                     let is_today = day == today;
+                    let col_ui = &mut cols[offset];
+                    let col_w = col_ui.available_width();
                     Frame::none()
-                        .fill(BG_CARD)
-                        .rounding(Rounding::same(6.0))
-                        .stroke(Stroke::new(1.0_f32, if is_today { GOLD } else { BORDER }))
-                        .inner_margin(8.0)
-                        .show(ui, |ui| {
-                            ui.set_width(col_w - 16.0);
-                            ui.set_min_height(360.0);
-                            ui.label(
-                                RichText::new(day.format("%a %d").to_string())
-                                    .strong()
-                                    .color(if is_today { GOLD } else { Color32::WHITE }),
-                            );
-                            ui.separator();
-                            let mut count = 0;
-                            for show in &self.data.shows {
-                                for season in &show.seasons {
-                                    for ep in &season.episodes {
-                                        if ep.air_date.as_deref() == Some(day_str.as_str()) {
-                                            count += 1;
-                                            let col = match ep.status.as_str() {
-                                                "downloaded" => OK_GREEN,
-                                                "missing" => WARN_RED,
-                                                _ => INFO_BLUE,
-                                            };
-                                            let label = format!(
-                                                "{}\nS{:02}E{:02} · {}",
-                                                show.name,
-                                                ep.season_number,
-                                                ep.episode_number,
-                                                ep.name
+                        .fill(if is_today { GOLD_SOFT } else { BG_CARD })
+                        .rounding(Rounding::same(8.0))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_today { GOLD_DIM } else { BORDER },
+                        ))
+                        .inner_margin(egui::Margin::symmetric(8.0, 10.0))
+                        .show(col_ui, |ui| {
+                            ui.set_width((col_w - 16.0).max(60.0));
+                            ui.set_min_height(min_h);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(day.format("%a").to_string().to_ascii_uppercase())
+                                            .size(11.0)
+                                            .strong()
+                                            .color(if is_today { GOLD } else { TEXT_FAINT }),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(day.format("%d").to_string())
+                                                .size(13.0)
+                                                .strong()
+                                                .color(if is_today { GOLD } else { TEXT_DIM }),
+                                        );
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                let line_r = ui.available_rect_before_wrap();
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(line_r.left(), line_r.top()),
+                                        egui::pos2(line_r.right(), line_r.top()),
+                                    ],
+                                    Stroke::new(1.0_f32, BORDER),
+                                );
+                                ui.add_space(8.0);
+
+                                let eps = &by_day[offset];
+                                if eps.is_empty() {
+                                    if is_today {
+                                        ui.label(
+                                            RichText::new("Nothing today")
+                                                .size(11.5)
+                                                .color(TEXT_FAINT),
+                                        );
+                                    }
+                                } else {
+                                    for (sid, sname, sn, en, ename, status) in eps {
+                                        let card_w = ui.available_width();
+                                        let ep_resp = Frame::none()
+                                            .fill(BG_MAIN)
+                                            .rounding(Rounding::same(6.0))
+                                            .stroke(Stroke::new(1.0_f32, BORDER))
+                                            .inner_margin(egui::Margin::symmetric(8.0, 7.0))
+                                            .show(ui, |ui| {
+                                                ui.set_width((card_w - 16.0).max(40.0));
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(sname)
+                                                                .strong()
+                                                                .size(12.0)
+                                                                .color(TEXT_MAIN),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    let meta = if ename.is_empty() {
+                                                        format!("S{:02}E{:02}", sn, en)
+                                                    } else {
+                                                        format!("S{:02}E{:02} · {}", sn, en, ename)
+                                                    };
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(meta)
+                                                                .size(11.0)
+                                                                .color(TEXT_DIM),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    ui.add_space(2.0);
+                                                    nf_badge(ui, status, status);
+                                                });
+                                            })
+                                            .response
+                                            .interact(egui::Sense::click());
+                                        if ep_resp.hovered() {
+                                            ui.painter().rect_stroke(
+                                                ep_resp.rect,
+                                                Rounding::same(6.0),
+                                                Stroke::new(1.0_f32, GOLD_DIM),
                                             );
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(label).size(11.0).color(col),
-                                                    )
-                                                    .fill(Color32::from_rgb(20, 20, 20))
-                                                    .min_size(Vec2::new(col_w - 22.0, 0.0)),
-                                                )
-                                                .clicked()
-                                            {
-                                                open_show = Some((show.tmdb_id, ep.season_number));
-                                            }
-                                            ui.add_space(4.0);
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                         }
+                                        if ep_resp.clicked() {
+                                            open_show = Some((*sid, *sn));
+                                        }
+                                        ui.add_space(6.0);
                                     }
                                 }
-                            }
-                            if count == 0 {
-                                ui.label(RichText::new("—").color(TEXT_DIM));
-                            }
+                            });
                         });
                 }
             });
@@ -2794,98 +3275,135 @@ impl NightfeedApp {
         let portal_st = self.web_portal.status();
 
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("Requests").size(24.0).strong());
+            ui.vertical(|ui| {
+                ui.heading(RichText::new("Requests").size(24.0).strong());
+                ui.label(
+                    RichText::new("Telegram bot & Web Request Portal approvals")
+                        .size(13.0)
+                        .color(TEXT_DIM),
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Configure in Settings").clicked() {
                     self.tab = Tab::Settings;
                 }
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(12.0);
 
-        // Live Telegram & Web Portal status cards
+        let mut test_tg = false;
         ui.columns(2, |cols| {
+            let w0 = cols[0].available_width();
             Frame::none()
                 .fill(BG_CARD)
-                .rounding(Rounding::same(6.0))
+                .rounding(Rounding::same(8.0))
                 .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(10.0)
+                .inner_margin(egui::Margin::symmetric(16.0, 14.0))
                 .show(&mut cols[0], |ui| {
-                    ui.label(RichText::new("TELEGRAM BOT").strong().color(GOLD));
-                    let (st_txt, st_col) = if tg_st.polling {
-                        ("Polling active", OK_GREEN)
-                    } else if tg_st.enabled {
-                        ("Enabled (check token)", WARN_RED)
-                    } else {
-                        ("Disabled", TEXT_DIM)
-                    };
-                    ui.label(RichText::new(st_txt).color(st_col));
-                    ui.label(
-                        RichText::new(format!(
-                            "Admin chats: {} · Request chats: {}",
-                            tg_st.admin_chat_id_count, tg_st.request_chat_id_count
-                        ))
-                        .size(11.0)
-                        .color(TEXT_DIM),
-                    );
-                    if let Some(ref err) = tg_st.last_error {
-                        ui.label(RichText::new(err).size(11.0).color(WARN_RED));
-                    }
-                    ui.add_space(4.0);
-                    if ui
-                        .add_enabled(
-                            !self.tg_testing,
-                            egui::Button::new(if self.tg_testing {
-                                "Sending…"
-                            } else {
-                                "Send test message"
-                            }),
-                        )
-                        .clicked()
-                    {
-                        let ctx = ui.ctx().clone();
-                        self.test_telegram(&ctx);
-                    }
+                    ui.set_width((w0 - 32.0).max(120.0));
+                    ui.set_min_height(108.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("TELEGRAM BOT").size(11.5).strong().color(GOLD));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if tg_st.polling {
+                                    nf_badge(ui, "Polling active", "online");
+                                } else if tg_st.enabled {
+                                    nf_badge(ui, "Check token", "error");
+                                } else {
+                                    nf_badge(ui, "Disabled", "ignored");
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Admin chats: {} · Request chats: {}",
+                                tg_st.admin_chat_id_count, tg_st.request_chat_id_count
+                            ))
+                            .size(12.5)
+                            .color(TEXT_DIM),
+                        );
+                        if let Some(ref err) = tg_st.last_error {
+                            ui.label(RichText::new(err).size(11.5).color(WARN_RED));
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.tg_testing,
+                                    egui::Button::new(if self.tg_testing {
+                                        "Sending…"
+                                    } else {
+                                        "Send test message"
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                test_tg = true;
+                            }
+                        });
+                    });
                 });
 
+            let w1 = cols[1].available_width();
             Frame::none()
                 .fill(BG_CARD)
-                .rounding(Rounding::same(6.0))
+                .rounding(Rounding::same(8.0))
                 .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(10.0)
+                .inner_margin(egui::Margin::symmetric(16.0, 14.0))
                 .show(&mut cols[1], |ui| {
-                    ui.label(RichText::new("WEB REQUEST PORTAL").strong().color(GOLD));
-                    let (st_txt, st_col) = if portal_st.listening {
-                        ("Listening", OK_GREEN)
-                    } else if portal_st.enabled {
-                        ("Starting / error", WARN_RED)
-                    } else {
-                        ("Disabled", TEXT_DIM)
-                    };
-                    ui.label(RichText::new(st_txt).color(st_col));
-                    if let Some(ref err) = portal_st.last_error {
-                        ui.label(RichText::new(err).size(11.0).color(WARN_RED));
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        for url in &portal_st.urls {
-                            if ui.small_button(format!("Open {}", url)).clicked() {
-                                let _ = open::that(url);
-                            }
+                    ui.set_width((w1 - 32.0).max(120.0));
+                    ui.set_min_height(108.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("WEB REQUEST PORTAL")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(GOLD),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if portal_st.listening {
+                                    nf_badge(ui, "Listening", "online");
+                                } else if portal_st.enabled {
+                                    nf_badge(ui, "Error", "error");
+                                } else {
+                                    nf_badge(ui, "Disabled", "ignored");
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(if portal_st.password_set {
+                                "Admin password: configured (scrypt)"
+                            } else {
+                                "Admin password: not set yet"
+                            })
+                            .size(12.5)
+                            .color(TEXT_DIM),
+                        );
+                        if let Some(ref err) = portal_st.last_error {
+                            ui.label(RichText::new(err).size(11.5).color(WARN_RED));
                         }
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for url in &portal_st.urls {
+                                if ui.button(format!("Open {}", url)).clicked() {
+                                    let _ = open::that(url);
+                                }
+                            }
+                        });
                     });
-                    ui.label(
-                        RichText::new(if portal_st.password_set {
-                            "Admin password: set (scrypt)"
-                        } else {
-                            "Admin password: not set yet"
-                        })
-                        .size(11.0)
-                        .color(TEXT_DIM),
-                    );
                 });
         });
 
-        ui.add_space(12.0);
+        if test_tg {
+            let ctx = ui.ctx().clone();
+            self.test_telegram(&ctx);
+        }
+
+        ui.add_space(14.0);
         let mut resolve_action: Option<(String, &'static str)> = None;
 
         ScrollArea::vertical().show(ui, |ui| {
@@ -2909,85 +3427,151 @@ impl NightfeedApp {
 
             ui.label(
                 RichText::new(format!("PENDING REQUESTS ({})", pending.len()))
+                    .size(11.5)
                     .strong()
                     .color(GOLD),
             );
             ui.add_space(6.0);
             if pending.is_empty() {
-                ui.label(RichText::new("No pending requests.").color(TEXT_DIM));
+                nf_card(ui, |ui| {
+                    ui.label(RichText::new("No pending requests.").color(TEXT_DIM));
+                });
             } else {
                 for r in &pending {
-                    Frame::none()
-                        .fill(BG_CARD)
-                        .rounding(Rounding::same(6.0))
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                    nf_card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            self.draw_poster(
+                                ui,
+                                r.poster_url.as_deref(),
+                                Vec2::new(36.0, 54.0),
+                                false,
+                            );
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
                                 let yr = r.year.map(|y| format!(" ({})", y)).unwrap_or_default();
-                                ui.label(RichText::new(format!("{}{}", r.title, yr)).strong());
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} · from {} ({})",
-                                        r.media_type,
-                                        r.requester_name.as_deref().unwrap_or("User"),
-                                        r.source.as_deref().unwrap_or("telegram")
-                                    ))
-                                    .size(12.0)
-                                    .color(TEXT_DIM),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .button(RichText::new("Deny").color(WARN_RED))
-                                        .clicked()
-                                    {
-                                        resolve_action = Some((r.id.clone(), "denied"));
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Approve").color(Color32::BLACK),
-                                            )
-                                            .fill(OK_GREEN),
-                                        )
-                                        .clicked()
-                                    {
-                                        resolve_action = Some((r.id.clone(), "approved"));
-                                    }
+                                ui.label(RichText::new(format!("{}{}", r.title, yr)).strong().size(14.5));
+                                ui.horizontal(|ui| {
+                                    nf_badge(ui, &r.media_type, "info");
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "from {} via {}",
+                                            r.requester_name.as_deref().unwrap_or("User"),
+                                            r.source.as_deref().unwrap_or("telegram")
+                                        ))
+                                        .size(12.0)
+                                        .color(TEXT_DIM),
+                                    );
                                 });
                             });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("Deny").color(WARN_RED))
+                                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(130, 60, 60))),
+                                    )
+                                    .clicked()
+                                {
+                                    resolve_action = Some((r.id.clone(), "denied"));
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Approve")
+                                                .strong()
+                                                .color(Color32::from_rgb(18, 28, 18)),
+                                        )
+                                        .fill(OK_GREEN),
+                                    )
+                                    .clicked()
+                                {
+                                    resolve_action = Some((r.id.clone(), "approved"));
+                                }
+                            });
                         });
-                    ui.add_space(4.0);
+                    });
+                    ui.add_space(6.0);
                 }
             }
 
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             ui.label(
                 RichText::new(format!("RECENT HISTORY ({})", resolved.len()))
+                    .size(11.5)
                     .strong()
                     .color(GOLD),
             );
-            ui.add_space(4.0);
-            for r in &resolved {
-                ui.horizontal(|ui| {
-                    let col = match r.status.as_str() {
-                        "approved" | "downloaded" => OK_GREEN,
-                        "denied" => WARN_RED,
-                        _ => TEXT_DIM,
-                    };
-                    ui.label(RichText::new(&r.title).strong());
-                    ui.label(RichText::new(&r.media_type).size(11.0).color(TEXT_DIM));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(&r.status).color(col));
-                        ui.label(
-                            RichText::new(r.requester_name.as_deref().unwrap_or("User"))
-                                .size(11.0)
-                                .color(TEXT_DIM),
-                        );
+            ui.add_space(6.0);
+
+            let table_w = ui.available_width();
+            Frame::none()
+                .fill(BG_CARD)
+                .rounding(Rounding::same(8.0))
+                .stroke(Stroke::new(1.0_f32, BORDER))
+                .inner_margin(0.0)
+                .show(ui, |ui| {
+                    ui.set_width(table_w);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        // Table header
+                        Frame::none()
+                            .fill(BG_TABLE_HEAD)
+                            .inner_margin(egui::Margin::symmetric(14.0, 9.0))
+                            .show(ui, |ui| {
+                                ui.set_width((table_w - 28.0).max(100.0));
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("TITLE").size(10.5).strong().color(TEXT_FAINT));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(RichText::new("STATUS").size(10.5).strong().color(TEXT_FAINT));
+                                        ui.add_space(56.0);
+                                        ui.label(RichText::new("REQUESTER").size(10.5).strong().color(TEXT_FAINT));
+                                    });
+                                });
+                            });
+
+                        for (idx, r) in resolved.iter().enumerate() {
+                            if idx > 0 || !resolved.is_empty() {
+                                let sep = ui.available_rect_before_wrap();
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(sep.left(), sep.top()),
+                                        egui::pos2(sep.right(), sep.top()),
+                                    ],
+                                    Stroke::new(1.0_f32, BORDER),
+                                );
+                            }
+                            Frame::none()
+                                .inner_margin(egui::Margin::symmetric(14.0, 9.0))
+                                .show(ui, |ui| {
+                                    ui.set_width((table_w - 28.0).max(100.0));
+                                    ui.horizontal(|ui| {
+                                        if r.poster_url.as_deref().is_some_and(|u| !u.is_empty()) {
+                                            self.draw_poster(
+                                                ui,
+                                                r.poster_url.as_deref(),
+                                                Vec2::new(26.0, 39.0),
+                                                false,
+                                            );
+                                            ui.add_space(6.0);
+                                        }
+                                        ui.label(RichText::new(&r.title).strong().size(13.5));
+                                        ui.add_space(4.0);
+                                        nf_badge(ui, &r.media_type, "ignored");
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            nf_badge(ui, &r.status, &r.status);
+                                            ui.add_space(12.0);
+                                            ui.label(
+                                                RichText::new(
+                                                    r.requester_name.as_deref().unwrap_or("User"),
+                                                )
+                                                .size(12.5)
+                                                .color(TEXT_DIM),
+                                            );
+                                        });
+                                    });
+                                });
+                        }
                     });
                 });
-                ui.separator();
-            }
         });
 
         if let Some((id, action)) = resolve_action {
@@ -2999,16 +3583,29 @@ impl NightfeedApp {
     fn render_live_tv(&mut self, ui: &mut Ui) {
         let st = self.live_tv.status();
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("Live TV").size(24.0).strong());
+            ui.vertical(|ui| {
+                ui.heading(RichText::new("Live TV").size(24.0).strong());
+                ui.label(
+                    RichText::new("HDHomeRun tuner, XMLTV guide & custom library channels")
+                        .size(13.0)
+                        .color(TEXT_DIM),
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add_enabled(
                         !self.livetv_refreshing,
-                        egui::Button::new(if self.livetv_refreshing {
-                            "Refreshing…"
-                        } else {
-                            "Refresh lineup & EPG"
-                        }),
+                        egui::Button::new(
+                            RichText::new(if self.livetv_refreshing {
+                                "Refreshing…"
+                            } else {
+                                "Refresh lineup & EPG"
+                            })
+                            .strong()
+                            .color(Color32::from_rgb(26, 20, 8)),
+                        )
+                        .fill(GOLD)
+                        .stroke(Stroke::new(1.0_f32, GOLD)),
                     )
                     .clicked()
                 {
@@ -3020,230 +3617,270 @@ impl NightfeedApp {
                 }
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(12.0);
 
-        // HDHomeRun server status bar
-        Frame::none()
-            .fill(BG_CARD)
-            .rounding(Rounding::same(6.0))
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let (badge, col) = if st.listening {
-                        ("HDHomeRun ONLINE", OK_GREEN)
-                    } else if st.enabled {
-                        ("Starting / Bind error", WARN_RED)
-                    } else {
-                        ("Live TV Disabled", TEXT_DIM)
-                    };
-                    ui.label(RichText::new(badge).strong().color(col));
-                    ui.label(
-                        RichText::new(format!(
-                            "· {}/{} tuners · {}/{} channels enabled · EPG IDs: {} · Encoder: {}",
-                            st.tuners_in_use,
-                            st.tuners,
-                            st.enabled_count,
-                            st.channel_count,
-                            st.epg_channel_count,
-                            st.hw_encoder
-                                .as_deref()
-                                .unwrap_or(if st.ffmpeg_found { "probing…" } else { "no ffmpeg" })
-                        ))
-                        .size(12.0)
-                        .color(TEXT_DIM),
-                    );
-                });
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("Tuner: {}", st.tuner_url)).monospace().size(11.0));
-                    if ui.small_button("Open").clicked() {
-                        let _ = open::that(&st.tuner_url);
-                    }
-                    ui.label(RichText::new(format!("XMLTV: {}", st.xmltv_url)).monospace().size(11.0));
-                    if ui.small_button("Open XMLTV").clicked() {
-                        let _ = open::that(&st.xmltv_url);
-                    }
-                });
-                if let Some(ref err) = st.last_error {
-                    ui.label(RichText::new(err).size(11.0).color(WARN_RED));
+        // Full-width HDHomeRun server status card
+        nf_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if st.listening {
+                    nf_badge(ui, "HDHomeRun ONLINE", "online");
+                } else if st.enabled {
+                    nf_badge(ui, "Bind error", "error");
+                } else {
+                    nf_badge(ui, "Disabled", "ignored");
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{}/{} tuners · {}/{} channels enabled · {} EPG IDs · Encoder: {}",
+                        st.tuners_in_use,
+                        st.tuners,
+                        st.enabled_count,
+                        st.channel_count,
+                        st.epg_channel_count,
+                        st.hw_encoder
+                            .as_deref()
+                            .unwrap_or(if st.ffmpeg_found { "probing…" } else { "no ffmpeg" })
+                    ))
+                    .size(12.5)
+                    .color(TEXT_DIM),
+                );
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Tuner:").size(12.0).color(TEXT_FAINT));
+                ui.label(RichText::new(&st.tuner_url).monospace().size(12.0));
+                if ui.small_button("Open").clicked() {
+                    let _ = open::that(&st.tuner_url);
+                }
+                ui.add_space(12.0);
+                ui.label(RichText::new("XMLTV:").size(12.0).color(TEXT_FAINT));
+                ui.label(RichText::new(&st.xmltv_url).monospace().size(12.0));
+                if ui.small_button("Open XMLTV").clicked() {
+                    let _ = open::that(&st.xmltv_url);
                 }
             });
-
-        ui.add_space(8.0);
-
-        // Add Custom Library Channel
-        Frame::none()
-            .fill(BG_CARD)
-            .rounding(Rounding::same(6.0))
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.label(RichText::new("ADD CUSTOM LIBRARY CHANNEL").strong().color(GOLD));
+            if let Some(ref err) = st.last_error {
                 ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.new_lib_ch_name)
-                            .hint_text("Channel name (e.g. Action Movies 24/7)")
-                            .desired_width(220.0),
-                    );
-                    egui::ComboBox::from_id_salt("lib_ch_mode")
-                        .selected_text(&self.new_lib_ch_mode)
+                ui.label(RichText::new(err).size(12.0).color(WARN_RED));
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // Full-width Add Custom Library Channel card
+        let mut add_lib_ch = false;
+        nf_section_card(ui, "ADD CUSTOM LIBRARY CHANNEL", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_lib_ch_name)
+                        .hint_text("Channel name (e.g. Action Movies 24/7)")
+                        .desired_width(260.0),
+                );
+                egui::ComboBox::from_id_salt("lib_ch_mode")
+                    .selected_text(&self.new_lib_ch_mode)
+                    .show_ui(ui, |ui| {
+                        for (val, lbl) in [
+                            ("random-mix", "Random mix"),
+                            ("random-movies", "Random movies"),
+                            ("random-episodes", "Random episodes"),
+                            ("latest-mix", "Latest mix"),
+                            ("latest-movies", "Latest movies"),
+                            ("latest-episodes", "Latest episodes"),
+                            ("show", "One show, in order"),
+                        ] {
+                            ui.selectable_value(&mut self.new_lib_ch_mode, val.into(), lbl);
+                        }
+                    });
+                if self.new_lib_ch_mode == "show" {
+                    let sel_name = self
+                        .new_lib_ch_show_id
+                        .and_then(|id| self.data.shows.iter().find(|s| s.tmdb_id == id))
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| "Pick show…".into());
+                    egui::ComboBox::from_id_salt("lib_ch_show")
+                        .selected_text(sel_name)
                         .show_ui(ui, |ui| {
-                            for (val, lbl) in [
-                                ("random-mix", "Random mix"),
-                                ("random-movies", "Random movies"),
-                                ("random-episodes", "Random episodes"),
-                                ("latest-mix", "Latest mix"),
-                                ("latest-movies", "Latest movies"),
-                                ("latest-episodes", "Latest episodes"),
-                                ("show", "One show, in order"),
-                            ] {
-                                ui.selectable_value(&mut self.new_lib_ch_mode, val.into(), lbl);
+                            for s in &self.data.shows {
+                                ui.selectable_value(
+                                    &mut self.new_lib_ch_show_id,
+                                    Some(s.tmdb_id),
+                                    &s.name,
+                                );
                             }
                         });
-                    if self.new_lib_ch_mode == "show" {
-                        let sel_name = self
-                            .new_lib_ch_show_id
-                            .and_then(|id| self.data.shows.iter().find(|s| s.tmdb_id == id))
-                            .map(|s| s.name.clone())
-                            .unwrap_or_else(|| "Pick show…".into());
-                        egui::ComboBox::from_id_salt("lib_ch_show")
-                            .selected_text(sel_name)
-                            .show_ui(ui, |ui| {
-                                for s in &self.data.shows {
-                                    ui.selectable_value(
-                                        &mut self.new_lib_ch_show_id,
-                                        Some(s.tmdb_id),
-                                        &s.name,
-                                    );
-                                }
-                            });
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Add channel").color(Color32::BLACK))
-                                .fill(GOLD),
-                        )
-                        .clicked()
-                    {
-                        let name = self.new_lib_ch_name.trim().to_string();
-                        if name.is_empty() {
-                            self.set_toast("Enter a channel name first", true);
-                        } else {
-                            let next_num = self
-                                .data
-                                .live_tv_lineup
-                                .iter()
-                                .map(|c| c.number)
-                                .max()
-                                .unwrap_or(100)
-                                + 1;
-                            let id = format!("lib-{}", Utc::now().timestamp_millis());
-                            let ch = LiveTvChannel {
-                                id: id.clone(),
-                                name: name.clone(),
-                                number: next_num,
-                                group: "Library".into(),
-                                logo: String::new(),
-                                tvg_id: id.clone(),
-                                url: format!("nightfeed://library/{}", id),
-                                enabled: true,
-                                kind: Some("library".into()),
-                                library_mode: Some(self.new_lib_ch_mode.clone()),
-                                show_tmdb_id: if self.new_lib_ch_mode == "show" {
-                                    self.new_lib_ch_show_id
-                                } else {
-                                    None
-                                },
-                                ..Default::default()
-                            };
-                            self.data.live_tv_lineup.insert(0, ch);
-                            self.new_lib_ch_name.clear();
-                            self.persist();
-                            self.set_toast(format!("Added library channel: {}", name), false);
-                        }
-                    }
-                });
+                }
+                if nf_primary_btn(ui, "+ Add channel").clicked() {
+                    add_lib_ch = true;
+                }
             });
+        });
 
-        ui.add_space(8.0);
+        if add_lib_ch {
+            let name = self.new_lib_ch_name.trim().to_string();
+            if name.is_empty() {
+                self.set_toast("Enter a channel name first", true);
+            } else {
+                let next_num = self
+                    .data
+                    .live_tv_lineup
+                    .iter()
+                    .map(|c| c.number)
+                    .max()
+                    .unwrap_or(100)
+                    + 1;
+                let id = format!("lib-{}", Utc::now().timestamp_millis());
+                let ch = LiveTvChannel {
+                    id: id.clone(),
+                    name: name.clone(),
+                    number: next_num,
+                    group: "Library".into(),
+                    logo: String::new(),
+                    tvg_id: id.clone(),
+                    url: format!("nightfeed://library/{}", id),
+                    enabled: true,
+                    kind: Some("library".into()),
+                    library_mode: Some(self.new_lib_ch_mode.clone()),
+                    show_tmdb_id: if self.new_lib_ch_mode == "show" {
+                        self.new_lib_ch_show_id
+                    } else {
+                        None
+                    },
+                    ..Default::default()
+                };
+                self.data.live_tv_lineup.insert(0, ch);
+                self.new_lib_ch_name.clear();
+                self.persist();
+                self.set_toast(format!("Added library channel: {}", name), false);
+            }
+        }
+
+        ui.add_space(12.0);
 
         // Filter bar
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.livetv_search)
                     .hint_text("Filter channels by name or group…")
-                    .desired_width(260.0),
+                    .desired_width(280.0),
             );
+            ui.add_space(6.0);
             ui.checkbox(&mut self.livetv_only_enabled, "Enabled only");
         });
-        ui.add_space(6.0);
+        ui.add_space(10.0);
 
         let q = self.livetv_search.trim().to_ascii_lowercase();
         let mut changed = false;
         let mut delete_id: Option<String> = None;
 
         ScrollArea::vertical().show(ui, |ui| {
-            let mut shown = 0usize;
-            for ch in &mut self.data.live_tv_lineup {
-                if self.livetv_only_enabled && !ch.enabled {
-                    continue;
-                }
-                if !q.is_empty()
-                    && !ch.name.to_ascii_lowercase().contains(&q)
-                    && !ch.group.to_ascii_lowercase().contains(&q)
-                {
-                    continue;
-                }
-                shown += 1;
-                if shown > 300 {
-                    ui.label(
-                        RichText::new("Showing first 300 matches — narrow the search box to see more.")
-                            .color(TEXT_DIM),
-                    );
-                    break;
-                }
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut ch.enabled, "").changed() {
-                        changed = true;
-                    }
-                    if ui
-                        .add(egui::DragValue::new(&mut ch.number).range(1..=9999))
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.label(RichText::new(&ch.name).strong());
-                    let is_lib = live_tv::is_library_channel(ch);
-                    if is_lib {
-                        ui.label(
-                            RichText::new(format!(
-                                "Library ({})",
-                                ch.library_mode.as_deref().unwrap_or("random-mix")
-                            ))
-                            .size(11.0)
-                            .color(GOLD),
-                        );
-                    } else if !ch.group.is_empty() {
-                        ui.label(RichText::new(&ch.group).size(11.0).color(TEXT_DIM));
-                    }
-                    if is_lib {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .small_button(RichText::new("Remove").color(WARN_RED))
-                                .clicked()
-                            {
-                                delete_id = Some(ch.id.clone());
+            let table_w = ui.available_width();
+            Frame::none()
+                .fill(BG_CARD)
+                .rounding(Rounding::same(8.0))
+                .stroke(Stroke::new(1.0_f32, BORDER))
+                .inner_margin(0.0)
+                .show(ui, |ui| {
+                    ui.set_width(table_w);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        Frame::none()
+                            .fill(BG_TABLE_HEAD)
+                            .inner_margin(egui::Margin::symmetric(14.0, 9.0))
+                            .show(ui, |ui| {
+                                ui.set_width((table_w - 28.0).max(100.0));
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("ON").size(10.5).strong().color(TEXT_FAINT));
+                                    ui.add_space(18.0);
+                                    ui.label(RichText::new("#").size(10.5).strong().color(TEXT_FAINT));
+                                    ui.add_space(36.0);
+                                    ui.label(RichText::new("CHANNEL").size(10.5).strong().color(TEXT_FAINT));
+                                });
+                            });
+
+                        let mut shown = 0usize;
+                        for ch in &mut self.data.live_tv_lineup {
+                            if self.livetv_only_enabled && !ch.enabled {
+                                continue;
                             }
-                        });
-                    }
+                            if !q.is_empty()
+                                && !ch.name.to_ascii_lowercase().contains(&q)
+                                && !ch.group.to_ascii_lowercase().contains(&q)
+                            {
+                                continue;
+                            }
+                            shown += 1;
+                            if shown > 300 {
+                                Frame::none()
+                                    .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                "Showing first 300 matches — narrow the filter to see more.",
+                                            )
+                                            .color(TEXT_DIM),
+                                        );
+                                    });
+                                break;
+                            }
+                            let sep = ui.available_rect_before_wrap();
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(sep.left(), sep.top()),
+                                    egui::pos2(sep.right(), sep.top()),
+                                ],
+                                Stroke::new(1.0_f32, BORDER),
+                            );
+                            Frame::none()
+                                .inner_margin(egui::Margin::symmetric(14.0, 9.0))
+                                .show(ui, |ui| {
+                                    ui.set_width((table_w - 28.0).max(100.0));
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut ch.enabled, "").changed() {
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .add(egui::DragValue::new(&mut ch.number).range(1..=9999))
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(RichText::new(&ch.name).strong().size(13.5));
+                                        let is_lib = live_tv::is_library_channel(ch);
+                                        if is_lib {
+                                            nf_badge(
+                                                ui,
+                                                &format!(
+                                                    "Library · {}",
+                                                    ch.library_mode.as_deref().unwrap_or("random-mix")
+                                                ),
+                                                "library",
+                                            );
+                                        } else if !ch.group.is_empty() {
+                                            nf_badge(ui, &ch.group, "ignored");
+                                        }
+                                        if is_lib {
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if ui
+                                                    .small_button(RichText::new("Remove").color(WARN_RED))
+                                                    .clicked()
+                                                {
+                                                    delete_id = Some(ch.id.clone());
+                                                }
+                                            });
+                                        }
+                                    });
+                                });
+                        }
+                        if shown == 0 {
+                            Frame::none()
+                                .inner_margin(egui::Margin::symmetric(14.0, 14.0))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("No matching channels.").color(TEXT_DIM));
+                                });
+                        }
+                    });
                 });
-                ui.separator();
-            }
-            if shown == 0 {
-                ui.label(RichText::new("No matching channels.").color(TEXT_DIM));
-            }
         });
 
         if let Some(did) = delete_id {
@@ -3257,9 +3894,19 @@ impl NightfeedApp {
 
     fn render_addons(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("Addons").size(24.0).strong());
+            ui.vertical(|ui| {
+                ui.heading(RichText::new("Addons").size(24.0).strong());
+                ui.label(
+                    RichText::new(format!(
+                        "{} installed · shared with Electron (%APPDATA%\\Nightfeed\\addons)",
+                        self.installed_addons.len()
+                    ))
+                    .size(13.0)
+                    .color(TEXT_DIM),
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Open addons folder").clicked() {
+                if ui.button("Open folder").clicked() {
                     let _ = std::fs::create_dir_all(addons::addons_dir());
                     let _ = open::that(addons::addons_dir());
                 }
@@ -3283,29 +3930,13 @@ impl NightfeedApp {
                         c.request_repaint();
                     });
                 }
-                if ui.button("Refresh installed").clicked() {
+                if ui.button("Refresh").clicked() {
                     self.installed_addons = addons::list_installed_addons();
                     self.addon_settings_cache = addons::read_addon_settings();
                 }
             });
         });
-        ui.add_space(6.0);
-        Frame::none()
-            .fill(BG_CARD)
-            .rounding(Rounding::same(6.0))
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Reads and preserves your Electron addons state (%APPDATA%\\Nightfeed\\addons\\). \
-                         JavaScript Electron addons remain intact when switching between Stable and Beta.",
-                    )
-                    .size(12.0)
-                    .color(TEXT_DIM),
-                );
-            });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         let mut toggle_action: Option<(String, bool)> = None;
         let mut save_addon_settings = false;
@@ -3313,78 +3944,126 @@ impl NightfeedApp {
         ScrollArea::vertical().show(ui, |ui| {
             ui.label(
                 RichText::new(format!("INSTALLED ADDONS ({})", self.installed_addons.len()))
+                    .size(11.5)
                     .strong()
                     .color(GOLD),
             );
-            ui.add_space(4.0);
+            ui.add_space(8.0);
             if self.installed_addons.is_empty() {
-                ui.label(RichText::new("No addons installed in %APPDATA%\\Nightfeed\\addons.").color(TEXT_DIM));
+                nf_card(ui, |ui| {
+                    ui.label(
+                        RichText::new("No addons installed in %APPDATA%\\Nightfeed\\addons.")
+                            .color(TEXT_DIM),
+                    );
+                });
             } else {
-                for a in &self.installed_addons {
-                    Frame::none()
-                        .fill(BG_CARD)
-                        .rounding(Rounding::same(6.0))
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let mut en = a.enabled;
-                                if ui.checkbox(&mut en, "").changed() {
-                                    toggle_action = Some((a.id.clone(), en));
-                                }
-                                ui.label(RichText::new(&a.name).strong());
-                                ui.label(
-                                    RichText::new(format!("v{} · {} · {}", a.version, a.author, a.source))
-                                        .size(11.0)
-                                        .color(TEXT_DIM),
-                                );
-                            });
-                            if !a.description.is_empty() {
-                                ui.label(RichText::new(&a.description).size(12.0).color(TEXT_DIM));
-                            }
-                            if let Some(cfg) = self.addon_settings_cache.get_mut(&a.id) {
-                                if !cfg.is_empty() {
-                                    ui.add_space(4.0);
-                                    let mut keys: Vec<String> = cfg.keys().cloned().collect();
-                                    keys.sort();
-                                    for k in keys {
-                                        if let Some(val) = cfg.get_mut(&k) {
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new(format!("{}:", k)).size(11.0).color(TEXT_DIM));
-                                                if ui.add(egui::TextEdit::singleline(val).desired_width(260.0)).changed() {
-                                                    save_addon_settings = true;
-                                                }
+                let avail = ui.available_width();
+                let cols = if avail >= 920.0 {
+                    3
+                } else if avail >= 580.0 {
+                    2
+                } else {
+                    1
+                };
+                let addons_list = self.installed_addons.clone();
+                for row in addons_list.chunks(cols) {
+                    ui.columns(cols, |col_uis| {
+                        for (idx, a) in row.iter().enumerate() {
+                            let cu = &mut col_uis[idx];
+                            let cw = cu.available_width();
+                            Frame::none()
+                                .fill(BG_CARD)
+                                .rounding(Rounding::same(8.0))
+                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .inner_margin(egui::Margin::symmetric(16.0, 14.0))
+                                .show(cu, |ui| {
+                                    ui.set_width((cw - 32.0).max(120.0));
+                                    ui.set_min_height(110.0);
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            let mut en = a.enabled;
+                                            if ui.checkbox(&mut en, "").changed() {
+                                                toggle_action = Some((a.id.clone(), en));
+                                            }
+                                            ui.label(RichText::new(&a.name).strong().size(15.0));
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                nf_badge(
+                                                    ui,
+                                                    if a.enabled { "Enabled" } else { "Off" },
+                                                    if a.enabled { "online" } else { "ignored" },
+                                                );
                                             });
+                                        });
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "v{} · {} · {}",
+                                                a.version, a.author, a.source
+                                            ))
+                                            .size(11.5)
+                                            .color(TEXT_FAINT),
+                                        );
+                                        if !a.description.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new(&a.description)
+                                                    .size(12.5)
+                                                    .color(TEXT_DIM),
+                                            );
                                         }
-                                    }
-                                }
-                            }
-                        });
-                    ui.add_space(4.0);
+                                        if let Some(cfg) = self.addon_settings_cache.get_mut(&a.id) {
+                                            if !cfg.is_empty() {
+                                                ui.add_space(8.0);
+                                                let mut keys: Vec<String> = cfg.keys().cloned().collect();
+                                                keys.sort();
+                                                for k in keys {
+                                                    if let Some(val) = cfg.get_mut(&k) {
+                                                        nf_field_label(ui, &humanize_addon_key(&k));
+                                                        if ui
+                                                            .add(
+                                                                egui::TextEdit::singleline(val)
+                                                                    .desired_width(f32::INFINITY),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            save_addon_settings = true;
+                                                        }
+                                                        ui.add_space(4.0);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                    ui.add_space(10.0);
                 }
             }
 
             if !self.addon_catalog.is_empty() {
-                ui.add_space(12.0);
+                ui.add_space(14.0);
                 ui.label(
                     RichText::new(format!("OFFICIAL CATALOG ({})", self.addon_catalog.len()))
+                        .size(11.5)
                         .strong()
                         .color(GOLD),
                 );
-                ui.add_space(4.0);
+                ui.add_space(8.0);
                 for c in &self.addon_catalog {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&c.name).strong());
-                        ui.label(
-                            RichText::new(format!("v{} · {}", c.version, c.author))
-                                .size(11.0)
-                                .color(TEXT_DIM),
-                        );
+                    nf_card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&c.name).strong().size(14.5));
+                            ui.label(
+                                RichText::new(format!("v{} · {}", c.version, c.author))
+                                    .size(12.0)
+                                    .color(TEXT_FAINT),
+                            );
+                        });
+                        if !c.description.is_empty() {
+                            ui.label(RichText::new(&c.description).size(12.5).color(TEXT_DIM));
+                        }
                     });
-                    if !c.description.is_empty() {
-                        ui.label(RichText::new(&c.description).size(12.0).color(TEXT_DIM));
-                    }
-                    ui.separator();
+                    ui.add_space(6.0);
                 }
             }
         });
@@ -3403,47 +4082,73 @@ impl NightfeedApp {
 
     fn render_settings(&mut self, ui: &mut Ui) {
         let vpn_st = self.vpn.status();
+        let mcp_st = self.mcp.status();
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("Settings").size(24.0).strong());
+            ui.vertical(|ui| {
+                ui.heading(RichText::new("Settings").size(24.0).strong());
+                ui.label(
+                    RichText::new("All settings are shared directly with Stable (Electron)")
+                        .size(13.0)
+                        .color(TEXT_DIM),
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let save_btn = egui::Button::new(
-                    RichText::new(if self.settings_dirty {
+                if nf_primary_btn(
+                    ui,
+                    if self.settings_dirty {
                         "Save settings *"
                     } else {
                         "Save settings"
-                    })
-                    .color(Color32::BLACK),
+                    },
                 )
-                .fill(GOLD);
-                if ui.add(save_btn).clicked() {
+                .clicked()
+                {
                     self.persist();
                     self.settings_dirty = false;
                     self.set_toast("Settings saved (shared with Electron)", false);
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
+
+        let mut do_check_updates = false;
+        let mut do_download_update = false;
+        let mut do_install_update: Option<PathBuf> = None;
+        let mut do_check_ovpn = false;
+        let mut do_redetect_ovpn = false;
+        let mut do_download_ovpn = false;
+        let mut do_install_ovpn: Option<PathBuf> = None;
+        let mut do_import_ovpn = false;
+        let mut do_connect_ovpn = false;
+        let mut do_disconnect_ovpn = false;
+        let mut do_test_tg = false;
+        let mut do_test_ftp = false;
+        let mut do_set_portal_pw = false;
+        let mut do_regen_mcp = false;
+        let mut do_copy_mcp = false;
+        let mut do_export_backup = false;
 
         ScrollArea::vertical().show(ui, |ui| {
-            // Updates & Release Channel
-            Frame::none()
-                .fill(BG_CARD)
-                .rounding(Rounding::same(6.0))
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.label(RichText::new("UPDATES & RELEASE CHANNEL").strong().color(GOLD));
-                    ui.add_space(6.0);
-                    ui.label(format!("Running: Nightfeed v{} (Native Rust Beta)", APP_VERSION));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Release channel:");
+            // 1. Updates & Release Channel
+            nf_section_card(ui, "UPDATES & RELEASE CHANNEL", |ui| {
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        nf_field_label(ui, "App version");
+                        ui.label(
+                            RichText::new(format!("v{} (Native Rust Beta)", APP_VERSION))
+                                .size(14.0)
+                                .strong(),
+                        );
+                    });
+                    cols[1].vertical(|ui| {
+                        nf_field_label(ui, "Release channel");
                         let prev = self.data.settings.update_channel.clone();
                         egui::ComboBox::from_id_salt("update_channel")
+                            .width(240.0)
                             .selected_text(if self.data.settings.update_channel == "stable" {
                                 "Stable (Electron)"
                             } else {
-                                "Beta (Native Rust)"
+                                "Beta (Native Rust rewrite)"
                             })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
@@ -3454,7 +4159,7 @@ impl NightfeedApp {
                                 ui.selectable_value(
                                     &mut self.data.settings.update_channel,
                                     "beta".into(),
-                                    "Beta (Native Rust)",
+                                    "Beta (Native Rust rewrite)",
                                 );
                             });
                         if self.data.settings.update_channel != prev {
@@ -3466,386 +4171,316 @@ impl NightfeedApp {
                             );
                         }
                     });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                });
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.update_checking && !self.update_downloading,
+                            egui::Button::new(if self.update_checking {
+                                "Checking…"
+                            } else {
+                                "Check for updates"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        do_check_updates = true;
+                    }
+                    if self.update_available.is_some() && self.update_installer_path.is_none() {
                         if ui
                             .add_enabled(
-                                !self.update_checking && !self.update_downloading,
-                                egui::Button::new(if self.update_checking {
-                                    "Checking…"
-                                } else {
-                                    "Check for updates"
+                                !self.update_downloading,
+                                egui::Button::new(match self.update_progress {
+                                    Some(p) if self.update_downloading => {
+                                        format!("Downloading {}%", p)
+                                    }
+                                    _ => "Download installer".into(),
                                 }),
                             )
                             .clicked()
                         {
-                            let ctx = ui.ctx().clone();
-                            self.check_updates(&ctx);
+                            do_download_update = true;
                         }
-                        if self.update_available.is_some() && self.update_installer_path.is_none() {
-                            if ui
-                                .add_enabled(
-                                    !self.update_downloading,
-                                    egui::Button::new(match self.update_progress {
-                                        Some(p) if self.update_downloading => {
-                                            format!("Downloading {}%", p)
-                                        }
-                                        _ => "Download installer".into(),
-                                    }),
-                                )
-                                .clicked()
-                            {
-                                let ctx = ui.ctx().clone();
-                                self.download_update(&ctx);
-                            }
+                    }
+                    if let Some(ref installer) = self.update_installer_path {
+                        if nf_primary_btn(ui, "Restart & install").clicked() {
+                            do_install_update = Some(installer.clone());
                         }
-                        if let Some(ref installer) = self.update_installer_path.clone() {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Restart & install").color(Color32::BLACK),
-                                    )
-                                    .fill(GOLD),
-                                )
-                                .clicked()
-                            {
-                                if let Err(e) = updater::launch_installer_and_exit(installer) {
-                                    self.set_toast(format!("Install launch failed: {}", e), true);
-                                }
-                            }
-                        }
-                    });
-                    if let Some(ref msg) = self.update_message {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(msg).color(if self.update_error.is_some() {
-                                WARN_RED
-                            } else {
-                                TEXT_DIM
-                            }),
-                        );
                     }
                 });
-
-            ui.add_space(10.0);
-
-            // OpenVPN Split Tunnel (uses Electron's exact VPN settings!)
-            Frame::none()
-                .fill(BG_CARD)
-                .rounding(Rounding::same(6.0))
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("VPN (OPENVPN TORRENT-ONLY SPLIT TUNNEL)")
-                            .strong()
-                            .color(GOLD),
-                    );
+                if let Some(ref msg) = self.update_message {
                     ui.add_space(6.0);
-                    let col = match vpn_st.state {
-                        VpnConnectionState::Connected => OK_GREEN,
-                        VpnConnectionState::Connecting => GOLD,
-                        VpnConnectionState::Error => WARN_RED,
-                        VpnConnectionState::Disconnected => TEXT_DIM,
-                    };
-                    ui.label(RichText::new(&vpn_st.message).color(col));
-                    let ovpn_summary = match (&vpn_st.openvpn_version, &vpn_st.openvpn_path) {
-                        (Some(v), Some(p)) => format!("v{} ({})", v, p),
-                        (None, Some(p)) => p.clone(),
-                        _ => "Not installed".into(),
-                    };
                     ui.label(
-                        RichText::new(format!(
-                            "OpenVPN: {} · Profile: {}",
-                            ovpn_summary,
-                            vpn_st.config_name.as_deref().unwrap_or("None")
-                        ))
-                        .size(11.0)
-                        .color(TEXT_DIM),
+                        RichText::new(msg).size(12.5).color(if self.update_error.is_some() {
+                            WARN_RED
+                        } else {
+                            TEXT_DIM
+                        }),
                     );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.ovpn_checking && !self.ovpn_downloading,
-                                egui::Button::new(if self.ovpn_checking {
-                                    "Checking OpenVPN…"
-                                } else {
-                                    "Check OpenVPN update"
-                                }),
-                            )
-                            .clicked()
-                        {
-                            let ctx = ui.ctx().clone();
-                            self.check_openvpn_updates(&ctx);
-                        }
-                        if ui.button("Re-detect").clicked() {
-                            self.vpn.refresh_openvpn_installation();
-                            let st = self.vpn.status();
-                            let msg = match st.openvpn_version {
-                                Some(v) => format!("Detected OpenVPN v{}", v),
-                                None if st.openvpn_found => "Detected OpenVPN".into(),
-                                None => "OpenVPN not found on this PC".into(),
-                            };
-                            self.set_toast(msg, !st.openvpn_found);
-                        }
-                        if let Some(ref info) = self.ovpn_available.clone() {
-                            if self.ovpn_installer_path.is_none() {
-                                let label = match self.ovpn_progress {
-                                    Some(p) if self.ovpn_downloading => {
-                                        format!("Downloading OpenVPN… {}%", p)
-                                    }
-                                    _ => format!("Download OpenVPN v{}", info.version),
-                                };
-                                if ui
-                                    .add_enabled(!self.ovpn_downloading, egui::Button::new(label))
-                                    .clicked()
-                                {
-                                    let ctx = ui.ctx().clone();
-                                    self.download_openvpn_update(&ctx);
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // 2. OpenVPN Split Tunnel + Version Checker
+            nf_section_card(ui, "VPN (OPENVPN TORRENT-ONLY SPLIT TUNNEL)", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (badge_txt, badge_kind) = match vpn_st.state {
+                        VpnConnectionState::Connected => ("Connected", "online"),
+                        VpnConnectionState::Connecting => ("Connecting…", "gold"),
+                        VpnConnectionState::Error => ("Error", "error"),
+                        VpnConnectionState::Disconnected => ("Disconnected", "ignored"),
+                    };
+                    nf_badge(ui, badge_txt, badge_kind);
+                    ui.label(RichText::new(&vpn_st.message).size(13.5).strong());
+                });
+                ui.add_space(4.0);
+                let ovpn_summary = match (&vpn_st.openvpn_version, &vpn_st.openvpn_path) {
+                    (Some(v), Some(p)) => format!("v{} ({})", v, p),
+                    (None, Some(p)) => p.clone(),
+                    _ => "Not installed".into(),
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "OpenVPN: {} · Profile: {}",
+                        ovpn_summary,
+                        vpn_st.config_name.as_deref().unwrap_or("None")
+                    ))
+                    .size(12.0)
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.ovpn_checking && !self.ovpn_downloading,
+                            egui::Button::new(if self.ovpn_checking {
+                                "Checking OpenVPN…"
+                            } else {
+                                "Check OpenVPN update"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        do_check_ovpn = true;
+                    }
+                    if ui.button("Re-detect").clicked() {
+                        do_redetect_ovpn = true;
+                    }
+                    if let Some(ref info) = self.ovpn_available {
+                        if self.ovpn_installer_path.is_none() {
+                            let label = match self.ovpn_progress {
+                                Some(p) if self.ovpn_downloading => {
+                                    format!("Downloading OpenVPN… {}%", p)
                                 }
-                            }
-                        }
-                        if let Some(ref msi) = self.ovpn_installer_path.clone() {
-                            let ver_lbl = self
-                                .ovpn_available
-                                .as_ref()
-                                .map(|i| format!("Install OpenVPN v{}", i.version))
-                                .unwrap_or_else(|| "Install OpenVPN".into());
+                                _ => format!("Download OpenVPN v{}", info.version),
+                            };
                             if ui
-                                .add(
-                                    egui::Button::new(RichText::new(ver_lbl).color(Color32::BLACK))
-                                        .fill(GOLD),
-                                )
+                                .add_enabled(!self.ovpn_downloading, egui::Button::new(label))
                                 .clicked()
                             {
-                                // Disconnect tunnel first so MSI can cleanly replace openvpn.exe
-                                if vpn_st.state == VpnConnectionState::Connected
-                                    || vpn_st.state == VpnConnectionState::Connecting
-                                {
-                                    self.vpn.disconnect();
-                                }
-                                match vpn::launch_openvpn_installer(msi) {
-                                    Ok(()) => self.set_toast(
-                                        "OpenVPN installer launched — click Re-detect after setup finishes",
-                                        false,
-                                    ),
-                                    Err(e) => self.set_toast(
-                                        format!("Could not launch OpenVPN installer: {}", e),
-                                        true,
-                                    ),
-                                }
+                                do_download_ovpn = true;
                             }
                         }
-                    });
-                    if let Some(ref msg) = self.ovpn_message {
-                        ui.label(
-                            RichText::new(msg)
-                                .size(11.0)
-                                .color(if self.ovpn_error.is_some() {
-                                    WARN_RED
-                                } else if self.ovpn_available.is_some() {
-                                    GOLD
-                                } else {
-                                    OK_GREEN
-                                }),
-                        );
                     }
-                    ui.add_space(6.0);
-                    if ui
-                        .checkbox(
-                            &mut self.data.settings.vpn_enabled,
-                            "Enable OpenVPN auto-connect on launch",
-                        )
-                        .changed()
-                    {
-                        self.settings_dirty = true;
+                    if let Some(ref msi) = self.ovpn_installer_path {
+                        let ver_lbl = self
+                            .ovpn_available
+                            .as_ref()
+                            .map(|i| format!("Install OpenVPN v{}", i.version))
+                            .unwrap_or_else(|| "Install OpenVPN".into());
+                        if nf_primary_btn(ui, &ver_lbl).clicked() {
+                            do_install_ovpn = Some(msi.clone());
+                        }
                     }
-                    if ui
-                        .checkbox(
-                            &mut self.data.settings.vpn_require_for_torrents,
-                            "Kill switch: require VPN connected for all torrents",
-                        )
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("Username:");
+                });
+                if let Some(ref msg) = self.ovpn_message {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(msg)
+                            .size(12.0)
+                            .color(if self.ovpn_error.is_some() {
+                                WARN_RED
+                            } else if self.ovpn_available.is_some() {
+                                GOLD
+                            } else {
+                                OK_GREEN
+                            }),
+                    );
+                }
+                ui.add_space(10.0);
+                if ui
+                    .checkbox(
+                        &mut self.data.settings.vpn_enabled,
+                        "Enable OpenVPN auto-connect on launch",
+                    )
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.data.settings.vpn_require_for_torrents,
+                        "Kill switch: require VPN connected for all torrents",
+                    )
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+                ui.add_space(8.0);
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        nf_field_label(ui, "VPN username");
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.data.settings.vpn_username)
-                                    .desired_width(180.0),
+                                    .desired_width(f32::INFINITY),
                             )
                             .changed()
                         {
                             self.settings_dirty = true;
                         }
-                        ui.label("Password:");
+                    });
+                    cols[1].vertical(|ui| {
+                        nf_field_label(ui, "VPN password");
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.data.settings.vpn_password)
                                     .password(true)
-                                    .desired_width(180.0),
+                                    .desired_width(f32::INFINITY),
                             )
                             .changed()
                         {
                             self.settings_dirty = true;
                         }
                     });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Import .ovpn…").clicked() {
-                            if let Some(src) = rfd::FileDialog::new()
-                                .add_filter("OpenVPN config", &["ovpn"])
-                                .pick_file()
-                            {
-                                match vpn::import_ovpn_config(&src) {
-                                    Ok((dest, name)) => {
-                                        self.data.settings.vpn_config_path = dest;
-                                        self.data.settings.vpn_config_name = name.clone();
-                                        self.persist();
-                                        self.set_toast(format!("Imported {}", name), false);
-                                    }
-                                    Err(e) => {
-                                        self.set_toast(format!("Import failed: {}", e), true);
-                                    }
-                                }
-                            }
-                        }
-                        if vpn_st.state == VpnConnectionState::Connected
-                            || vpn_st.state == VpnConnectionState::Connecting
-                        {
-                            if ui.button("Disconnect").clicked() {
-                                self.vpn.disconnect();
-                            }
-                        } else if ui.button("Connect VPN").clicked() {
-                            self.persist();
-                            self.vpn.connect(self.data.settings.clone());
-                        }
-                    });
                 });
-
-            ui.add_space(10.0);
-
-            // Library & Process Folders
-            Frame::none()
-                .fill(BG_CARD)
-                .rounding(Rounding::same(6.0))
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.label(RichText::new("LIBRARY & DOWNLOAD FOLDERS").strong().color(GOLD));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label("TV folder:");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Import .ovpn…").clicked() {
+                        do_import_ovpn = true;
+                    }
+                    if vpn_st.state == VpnConnectionState::Connected
+                        || vpn_st.state == VpnConnectionState::Connecting
+                    {
                         if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.data.settings.library_root)
-                                    .desired_width(400.0),
-                            )
-                            .changed()
+                            .button(RichText::new("Disconnect").color(WARN_RED))
+                            .clicked()
                         {
+                            do_disconnect_ovpn = true;
+                        }
+                    } else if nf_primary_btn(ui, "Connect VPN").clicked() {
+                        do_connect_ovpn = true;
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+
+            // 3. Library & Download Folders
+            nf_section_card(ui, "LIBRARY & DOWNLOAD FOLDERS", |ui| {
+                nf_field_label(ui, "TV Shows folder");
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 96.0).max(160.0);
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.data.settings.library_root)
+                                .desired_width(w),
+                        )
+                        .changed()
+                    {
+                        if let Some(first) = self.data.settings.library_roots.first_mut() {
+                            *first = self.data.settings.library_root.clone();
+                        } else {
+                            self.data
+                                .settings
+                                .library_roots
+                                .push(self.data.settings.library_root.clone());
+                        }
+                        self.settings_dirty = true;
+                    }
+                    if ui.button("Browse…").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            let p = dir.to_string_lossy().to_string();
+                            self.data.settings.library_root = p.clone();
                             if let Some(first) = self.data.settings.library_roots.first_mut() {
-                                *first = self.data.settings.library_root.clone();
+                                *first = p;
                             } else {
-                                self.data
-                                    .settings
-                                    .library_roots
-                                    .push(self.data.settings.library_root.clone());
+                                self.data.settings.library_roots.push(p);
                             }
                             self.settings_dirty = true;
                         }
-                        if ui.button("Browse…").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                let p = dir.to_string_lossy().to_string();
-                                self.data.settings.library_root = p.clone();
-                                if let Some(first) = self.data.settings.library_roots.first_mut() {
-                                    *first = p;
-                                } else {
-                                    self.data.settings.library_roots.push(p);
-                                }
-                                self.settings_dirty = true;
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Movie folder:");
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(
-                                    &mut self.data.settings.movie_library_root,
-                                )
-                                .desired_width(400.0),
-                            )
-                            .changed()
-                        {
-                            if let Some(first) = self.data.settings.movie_library_roots.first_mut() {
-                                *first = self.data.settings.movie_library_root.clone();
-                            } else {
-                                self.data
-                                    .settings
-                                    .movie_library_roots
-                                    .push(self.data.settings.movie_library_root.clone());
-                            }
-                            self.settings_dirty = true;
-                        }
-                        if ui.button("Browse…").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                let p = dir.to_string_lossy().to_string();
-                                self.data.settings.movie_library_root = p.clone();
-                                if let Some(first) =
-                                    self.data.settings.movie_library_roots.first_mut()
-                                {
-                                    *first = p;
-                                } else {
-                                    self.data.settings.movie_library_roots.push(p);
-                                }
-                                self.settings_dirty = true;
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Process folder:");
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.data.settings.process_folder)
-                                    .hint_text("Optional staging folder")
-                                    .desired_width(400.0),
-                            )
-                            .changed()
-                        {
-                            self.settings_dirty = true;
-                        }
-                        if ui.button("Browse…").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                self.data.settings.process_folder =
-                                    dir.to_string_lossy().to_string();
-                                self.settings_dirty = true;
-                            }
-                        }
-                    });
+                    }
                 });
+                ui.add_space(8.0);
+                nf_field_label(ui, "Movies folder");
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 96.0).max(160.0);
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.data.settings.movie_library_root)
+                                .desired_width(w),
+                        )
+                        .changed()
+                    {
+                        if let Some(first) = self.data.settings.movie_library_roots.first_mut() {
+                            *first = self.data.settings.movie_library_root.clone();
+                        } else {
+                            self.data
+                                .settings
+                                .movie_library_roots
+                                .push(self.data.settings.movie_library_root.clone());
+                        }
+                        self.settings_dirty = true;
+                    }
+                    if ui.button("Browse…").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            let p = dir.to_string_lossy().to_string();
+                            self.data.settings.movie_library_root = p.clone();
+                            if let Some(first) = self.data.settings.movie_library_roots.first_mut() {
+                                *first = p;
+                            } else {
+                                self.data.settings.movie_library_roots.push(p);
+                            }
+                            self.settings_dirty = true;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                nf_field_label(ui, "Process / staging folder (optional)");
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 96.0).max(160.0);
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.data.settings.process_folder)
+                                .hint_text("Download, verify, rename, then move to library")
+                                .desired_width(w),
+                        )
+                        .changed()
+                    {
+                        self.settings_dirty = true;
+                    }
+                    if ui.button("Browse…").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.data.settings.process_folder =
+                                dir.to_string_lossy().to_string();
+                            self.settings_dirty = true;
+                        }
+                    }
+                });
+            });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // Quality, Speed Limits & Blocklists
-            Frame::none()
-                .fill(BG_CARD)
-                .rounding(Rounding::same(6.0))
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("QUALITY, MINIMUM FILE SIZES & SPEED LIMITS")
-                            .strong()
-                            .color(GOLD),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label("TV preferred:");
+            // 4. Quality, Minimum File Sizes, Speed Limits & Blocklists
+            nf_section_card(ui, "QUALITY, MINIMUM FILE SIZES & SPEED LIMITS", |ui| {
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        nf_field_label(ui, "TV preferred resolution");
                         let prev = self.data.settings.default_resolution.clone();
                         egui::ComboBox::from_id_salt("tv_pref")
+                            .width(180.0)
                             .selected_text(&self.data.settings.default_resolution)
                             .show_ui(ui, |ui| {
                                 for r in ["720p", "1080p", "2160p"] {
@@ -3859,9 +4494,25 @@ impl NightfeedApp {
                         if self.data.settings.default_resolution != prev {
                             self.settings_dirty = true;
                         }
-                        ui.label("Movie preferred:");
+                        ui.add_space(8.0);
+                        nf_field_label(ui, "TV minimum size MB (720p / 1080p / 2160p)");
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_tv_720p).speed(10).suffix(" MB")).changed() {
+                                self.settings_dirty = true;
+                            }
+                            if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_tv_1080p).speed(10).suffix(" MB")).changed() {
+                                self.settings_dirty = true;
+                            }
+                            if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_tv_2160p).speed(25).suffix(" MB")).changed() {
+                                self.settings_dirty = true;
+                            }
+                        });
+                    });
+                    cols[1].vertical(|ui| {
+                        nf_field_label(ui, "Movie preferred resolution");
                         let prev_m = self.data.settings.default_movie_resolution.clone();
                         egui::ComboBox::from_id_salt("mov_pref")
+                            .width(180.0)
                             .selected_text(&self.data.settings.default_movie_resolution)
                             .show_ui(ui, |ui| {
                                 for r in ["720p", "1080p", "2160p"] {
@@ -3875,69 +4526,77 @@ impl NightfeedApp {
                         if self.data.settings.default_movie_resolution != prev_m {
                             self.settings_dirty = true;
                         }
+                        ui.add_space(8.0);
+                        nf_field_label(ui, "Movie minimum size MB (720p / 1080p / 2160p)");
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_movie_720p).speed(25).suffix(" MB")).changed() {
+                                self.settings_dirty = true;
+                            }
+                            if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_movie_1080p).speed(50).suffix(" MB")).changed() {
+                                self.settings_dirty = true;
+                            }
+                            if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_movie_2160p).speed(100).suffix(" MB")).changed() {
+                                self.settings_dirty = true;
+                            }
+                        });
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("TV min MB (720 / 1080 / 2160):");
-                        if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_tv_720p).speed(10)).changed() {
-                            self.settings_dirty = true;
-                        }
-                        if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_tv_1080p).speed(10)).changed() {
-                            self.settings_dirty = true;
-                        }
-                        if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_tv_2160p).speed(25)).changed() {
-                            self.settings_dirty = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Movie min MB (720 / 1080 / 2160):");
-                        if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_movie_720p).speed(25)).changed() {
-                            self.settings_dirty = true;
-                        }
-                        if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_movie_1080p).speed(50)).changed() {
-                            self.settings_dirty = true;
-                        }
-                        if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_movie_2160p).speed(100)).changed() {
-                            self.settings_dirty = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Min seeders:");
+                });
+
+                ui.add_space(10.0);
+                ui.columns(4, |cols| {
+                    cols[0].vertical(|ui| {
+                        nf_field_label(ui, "Min seeders");
                         if ui.add(egui::DragValue::new(&mut self.data.settings.min_seeders)).changed() {
                             self.settings_dirty = true;
                         }
-                        ui.label("Max connections:");
+                    });
+                    cols[1].vertical(|ui| {
+                        nf_field_label(ui, "Max connections");
                         if ui.add(egui::DragValue::new(&mut self.data.settings.max_connections).range(10..=120)).changed() {
                             self.settings_dirty = true;
                         }
-                        ui.label("DL KB/s (0=∞):");
+                    });
+                    cols[2].vertical(|ui| {
+                        nf_field_label(ui, "DL cap KB/s (0=∞)");
                         if ui.add(egui::DragValue::new(&mut self.data.settings.max_download_speed_kbps).speed(50)).changed() {
                             self.settings_dirty = true;
                         }
-                        ui.label("UL KB/s (0=∞):");
+                    });
+                    cols[3].vertical(|ui| {
+                        nf_field_label(ui, "UL cap KB/s (0=∞)");
                         if ui.add(egui::DragValue::new(&mut self.data.settings.max_upload_speed_kbps).speed(50)).changed() {
                             self.settings_dirty = true;
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("TV blocklist:");
+                });
+
+                ui.add_space(10.0);
+                // Multiline blocklists so newline-separated phrases never render as tofu boxes
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        nf_field_label(ui, "TV blocklist (one phrase per line or comma)");
                         if ui
                             .add(
-                                egui::TextEdit::singleline(&mut self.data.settings.torrent_block_tv)
-                                    .hint_text("e.g. cam, telesync, hardcoded")
-                                    .desired_width(240.0),
+                                egui::TextEdit::multiline(&mut self.data.settings.torrent_block_tv)
+                                    .desired_rows(3)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("e.g. cam\ntelesync\nhardcoded"),
                             )
                             .changed()
                         {
                             self.settings_dirty = true;
                         }
-                        ui.label("Movie blocklist:");
+                    });
+                    cols[1].vertical(|ui| {
+                        nf_field_label(ui, "Movie blocklist (one phrase per line or comma)");
                         if ui
                             .add(
-                                egui::TextEdit::singleline(
+                                egui::TextEdit::multiline(
                                     &mut self.data.settings.torrent_block_movies,
                                 )
-                                .hint_text("e.g. cam, ts, hdcam")
-                                .desired_width(240.0),
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("e.g. cam\ncamrip\nhdcam"),
                             )
                             .changed()
                         {
@@ -3945,103 +4604,113 @@ impl NightfeedApp {
                         }
                     });
                 });
+            });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // Torrent Indexer Sources (shared directly with Electron's torrentSources!)
-            Frame::none()
-                .fill(BG_CARD)
-                .rounding(Rounding::same(6.0))
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.label(RichText::new("TORRENT INDEXERS (SHARED WITH ELECTRON)").strong().color(GOLD));
-                    ui.add_space(6.0);
-                    let src = &mut self.data.settings.torrent_sources;
-                    ui.horizontal_wrapped(|ui| {
+            // 5. Torrent Indexers (3-column clean grid matching Electron .source-grid)
+            nf_section_card(ui, "TORRENT INDEXERS (SHARED WITH ELECTRON)", |ui| {
+                let src = &mut self.data.settings.torrent_sources;
+                ui.columns(3, |cols| {
+                    cols[0].vertical(|ui| {
                         for (flag, name) in [
-                            (&mut src.apibay, "Apibay"),
+                            (&mut src.apibay, "Apibay (TPB)"),
                             (&mut src.knaben, "Knaben"),
                             (&mut src.torrentscsv, "Torrents.csv"),
                             (&mut src.eztv, "EZTV"),
-                            (&mut src.yts, "YTS"),
-                            (&mut src.solidtorrents, "SolidTorrents"),
-                            (&mut src.limetorrents, "LimeTorrents"),
-                            (&mut src.nyaa, "Nyaa"),
-                            (&mut src.animetosho, "AnimeTosho"),
-                            (&mut src.sukebei, "Sukebei"),
-                            (&mut src.jackett, "Jackett"),
                         ] {
                             if ui.checkbox(flag, name).changed() {
                                 self.settings_dirty = true;
                             }
                         }
                     });
-                    if self.data.settings.torrent_sources.jackett {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Jackett URL:");
+                    cols[1].vertical(|ui| {
+                        for (flag, name) in [
+                            (&mut src.yts, "YTS (Movies)"),
+                            (&mut src.solidtorrents, "SolidTorrents"),
+                            (&mut src.limetorrents, "LimeTorrents"),
+                            (&mut src.nyaa, "Nyaa"),
+                        ] {
+                            if ui.checkbox(flag, name).changed() {
+                                self.settings_dirty = true;
+                            }
+                        }
+                    });
+                    cols[2].vertical(|ui| {
+                        for (flag, name) in [
+                            (&mut src.animetosho, "AnimeTosho"),
+                            (&mut src.sukebei, "Sukebei"),
+                            (&mut src.jackett, "Jackett (Torznab)"),
+                        ] {
+                            if ui.checkbox(flag, name).changed() {
+                                self.settings_dirty = true;
+                            }
+                        }
+                    });
+                });
+                if self.data.settings.torrent_sources.jackett {
+                    ui.add_space(8.0);
+                    ui.columns(2, |cols| {
+                        cols[0].vertical(|ui| {
+                            nf_field_label(ui, "Jackett URL");
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut self.data.settings.jackett_url)
-                                        .desired_width(220.0),
-                                )
-                                .changed()
-                            {
-                                self.settings_dirty = true;
-                            }
-                            ui.label("API key:");
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.data.settings.jackett_api_key,
-                                    )
-                                    .password(true)
-                                    .desired_width(200.0),
+                                        .desired_width(f32::INFINITY),
                                 )
                                 .changed()
                             {
                                 self.settings_dirty = true;
                             }
                         });
-                    }
-                });
+                        cols[1].vertical(|ui| {
+                            nf_field_label(ui, "Jackett API key");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.data.settings.jackett_api_key,
+                                    )
+                                    .password(true)
+                                    .desired_width(f32::INFINITY),
+                                )
+                                .changed()
+                            {
+                                self.settings_dirty = true;
+                            }
+                        });
+                    });
+                }
+            });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // Live TV (HDHomeRun / IPTV / XMLTV)
-            Frame::none()
-                .fill(BG_CARD)
-                .rounding(Rounding::same(6.0))
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("LIVE TV (HDHOMERUN TUNER & IPTV)")
-                            .strong()
-                            .color(GOLD),
-                    );
-                    ui.add_space(6.0);
-                    if ui
-                        .checkbox(
-                            &mut self.data.settings.live_tv_enabled,
-                            "Enable Live TV HDHomeRun server",
-                        )
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Port:");
+            // 6. Live TV
+            nf_section_card(ui, "LIVE TV (HDHOMERUN TUNER & IPTV)", |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.data.settings.live_tv_enabled,
+                        "Enable Live TV HDHomeRun server",
+                    )
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+                ui.add_space(8.0);
+                ui.columns(4, |cols| {
+                    cols[0].vertical(|ui| {
+                        nf_field_label(ui, "Port");
                         if ui
                             .add(egui::DragValue::new(&mut self.data.settings.live_tv_port).range(1024..=65535))
                             .changed()
                         {
                             self.settings_dirty = true;
                         }
-                        ui.label("Bind:");
+                    });
+                    cols[1].vertical(|ui| {
+                        nf_field_label(ui, "Bind");
                         let prev_b = self.data.settings.live_tv_bind.clone();
                         egui::ComboBox::from_id_salt("ltv_bind")
+                            .width(120.0)
                             .selected_text(&self.data.settings.live_tv_bind)
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut self.data.settings.live_tv_bind, "lan".into(), "lan");
@@ -4050,16 +4719,21 @@ impl NightfeedApp {
                         if self.data.settings.live_tv_bind != prev_b {
                             self.settings_dirty = true;
                         }
-                        ui.label("Tuners:");
+                    });
+                    cols[2].vertical(|ui| {
+                        nf_field_label(ui, "Tuners");
                         if ui
                             .add(egui::DragValue::new(&mut self.data.settings.live_tv_tuners).range(1..=16))
                             .changed()
                         {
                             self.settings_dirty = true;
                         }
-                        ui.label("Buffer:");
+                    });
+                    cols[3].vertical(|ui| {
+                        nf_field_label(ui, "Buffer mode");
                         let prev_m = self.data.settings.live_tv_buffer_mode.clone();
                         egui::ComboBox::from_id_salt("ltv_buf")
+                            .width(120.0)
                             .selected_text(&self.data.settings.live_tv_buffer_mode)
                             .show_ui(ui, |ui| {
                                 for m in ["memory", "ffmpeg", "off"] {
@@ -4070,87 +4744,94 @@ impl NightfeedApp {
                             self.settings_dirty = true;
                         }
                     });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Source:");
-                        let prev_s = self.data.settings.live_tv_source_type.clone();
-                        egui::ComboBox::from_id_salt("ltv_src")
-                            .selected_text(&self.data.settings.live_tv_source_type)
-                            .show_ui(ui, |ui| {
-                                for s in ["none", "direct", "m3u", "xtream"] {
-                                    ui.selectable_value(&mut self.data.settings.live_tv_source_type, s.into(), s);
-                                }
-                            });
-                        if self.data.settings.live_tv_source_type != prev_s {
-                            self.settings_dirty = true;
-                        }
-                        if ui
-                            .checkbox(&mut self.data.settings.live_tv_hide_adult, "Hide adult")
-                            .changed()
-                        {
-                            self.settings_dirty = true;
-                        }
-                        if ui
-                            .checkbox(&mut self.data.settings.live_tv_fake_epg_missing, "Fake EPG when missing")
-                            .changed()
-                        {
-                            self.settings_dirty = true;
-                        }
-                    });
-                    match self.data.settings.live_tv_source_type.as_str() {
-                        "direct" => {
-                            ui.horizontal(|ui| {
-                                ui.label("Stream URL:");
-                                if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_direct_url).desired_width(360.0)).changed() {
-                                    self.settings_dirty = true;
-                                }
-                            });
-                        }
-                        "m3u" => {
-                            ui.horizontal(|ui| {
-                                ui.label("M3U URL/path:");
-                                if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_m3u_url).desired_width(360.0)).changed() {
-                                    self.settings_dirty = true;
-                                }
-                            });
-                        }
-                        "xtream" => {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("Host:");
-                                if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_xtream_host).desired_width(200.0)).changed() {
-                                    self.settings_dirty = true;
-                                }
-                                ui.label("User:");
-                                if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_xtream_username).desired_width(120.0)).changed() {
-                                    self.settings_dirty = true;
-                                }
-                                ui.label("Pass:");
-                                if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_xtream_password).password(true).desired_width(120.0)).changed() {
-                                    self.settings_dirty = true;
-                                }
-                            });
-                        }
-                        _ => {}
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Source:").color(TEXT_DIM));
+                    let prev_s = self.data.settings.live_tv_source_type.clone();
+                    egui::ComboBox::from_id_salt("ltv_src")
+                        .width(130.0)
+                        .selected_text(&self.data.settings.live_tv_source_type)
+                        .show_ui(ui, |ui| {
+                            for s in ["none", "direct", "m3u", "xtream"] {
+                                ui.selectable_value(&mut self.data.settings.live_tv_source_type, s.into(), s);
+                            }
+                        });
+                    if self.data.settings.live_tv_source_type != prev_s {
+                        self.settings_dirty = true;
                     }
-                    ui.horizontal(|ui| {
-                        ui.label("XMLTV URL:");
+                    ui.add_space(12.0);
+                    if ui
+                        .checkbox(&mut self.data.settings.live_tv_hide_adult, "Hide adult channels")
+                        .changed()
+                    {
+                        self.settings_dirty = true;
+                    }
+                    if ui
+                        .checkbox(&mut self.data.settings.live_tv_fake_epg_missing, "Fake EPG when missing")
+                        .changed()
+                    {
+                        self.settings_dirty = true;
+                    }
+                });
+                ui.add_space(8.0);
+                match self.data.settings.live_tv_source_type.as_str() {
+                    "direct" => {
+                        nf_field_label(ui, "Direct stream URL");
+                        if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_direct_url).desired_width(f32::INFINITY)).changed() {
+                            self.settings_dirty = true;
+                        }
+                    }
+                    "m3u" => {
+                        nf_field_label(ui, "M3U playlist URL or local file path");
+                        if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_m3u_url).desired_width(f32::INFINITY)).changed() {
+                            self.settings_dirty = true;
+                        }
+                    }
+                    "xtream" => {
+                        ui.columns(3, |cols| {
+                            cols[0].vertical(|ui| {
+                                nf_field_label(ui, "Xtream host");
+                                if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_xtream_host).desired_width(f32::INFINITY)).changed() {
+                                    self.settings_dirty = true;
+                                }
+                            });
+                            cols[1].vertical(|ui| {
+                                nf_field_label(ui, "Username");
+                                if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_xtream_username).desired_width(f32::INFINITY)).changed() {
+                                    self.settings_dirty = true;
+                                }
+                            });
+                            cols[2].vertical(|ui| {
+                                nf_field_label(ui, "Password");
+                                if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_xtream_password).password(true).desired_width(f32::INFINITY)).changed() {
+                                    self.settings_dirty = true;
+                                }
+                            });
+                        });
+                    }
+                    _ => {}
+                }
+                ui.add_space(6.0);
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        nf_field_label(ui, "XMLTV URL (optional .xml or .xml.gz)");
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.data.settings.live_tv_xmltv_url)
-                                    .hint_text("Optional (.xml or .xml.gz)")
-                                    .desired_width(360.0),
+                                    .desired_width(f32::INFINITY),
                             )
                             .changed()
                         {
                             self.settings_dirty = true;
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("FFmpeg path:");
+                    cols[1].vertical(|ui| {
+                        nf_field_label(ui, "FFmpeg path (auto-detected if blank)");
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.data.settings.live_tv_ffmpeg_path)
-                                    .hint_text("Auto-detected if blank")
-                                    .desired_width(360.0),
+                                    .desired_width(f32::INFINITY),
                             )
                             .changed()
                         {
@@ -4158,211 +4839,192 @@ impl NightfeedApp {
                         }
                     });
                 });
+            });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // Telegram Bot
-            Frame::none()
-                .fill(BG_CARD)
-                .rounding(Rounding::same(6.0))
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.label(RichText::new("TELEGRAM BOT").strong().color(GOLD));
-                    ui.add_space(6.0);
-                    if ui
-                        .checkbox(&mut self.data.settings.telegram_enabled, "Enable Telegram bot polling")
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("Bot token:");
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.data.settings.telegram_bot_token)
-                                    .password(true)
-                                    .desired_width(320.0),
-                            )
-                            .changed()
-                        {
-                            self.settings_dirty = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Admin chat IDs:");
+            // 7. Telegram Bot
+            nf_section_card(ui, "TELEGRAM BOT", |ui| {
+                if ui
+                    .checkbox(&mut self.data.settings.telegram_enabled, "Enable Telegram bot polling")
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+                ui.add_space(8.0);
+                nf_field_label(ui, "Bot token");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.data.settings.telegram_bot_token)
+                            .password(true)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+                ui.add_space(8.0);
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        nf_field_label(ui, "Admin chat IDs");
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.data.settings.telegram_admin_chat_ids)
                                     .hint_text("Comma-separated chat IDs")
-                                    .desired_width(200.0),
+                                    .desired_width(f32::INFINITY),
                             )
                             .changed()
                         {
                             self.settings_dirty = true;
                         }
-                        ui.label("Request chat IDs:");
+                    });
+                    cols[1].vertical(|ui| {
+                        nf_field_label(ui, "Request-only chat IDs");
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.data.settings.telegram_request_chat_ids)
                                     .hint_text("Comma-separated chat IDs")
-                                    .desired_width(200.0),
+                                    .desired_width(f32::INFINITY),
                             )
                             .changed()
                         {
                             self.settings_dirty = true;
                         }
                     });
-                    ui.add_space(4.0);
-                    if ui
-                        .add_enabled(!self.tg_testing, egui::Button::new("Send test message"))
-                        .clicked()
-                    {
-                        let ctx = ui.ctx().clone();
-                        self.test_telegram(&ctx);
-                    }
                 });
+                ui.add_space(8.0);
+                if ui
+                    .add_enabled(!self.tg_testing, egui::Button::new("Send test message"))
+                    .clicked()
+                {
+                    do_test_tg = true;
+                }
+            });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // Web Request Portal
-            Frame::none()
-                .fill(BG_CARD)
-                .rounding(Rounding::same(6.0))
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.label(RichText::new("WEB REQUEST PORTAL").strong().color(GOLD));
-                    ui.add_space(6.0);
-                    if ui
-                        .checkbox(&mut self.data.settings.web_portal_enabled, "Enable Web Request Portal")
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("Port:");
-                        if ui
-                            .add(egui::DragValue::new(&mut self.data.settings.web_portal_port).range(1024..=65535))
-                            .changed()
-                        {
-                            self.settings_dirty = true;
-                        }
-                        ui.label("Bind:");
-                        let prev_b = self.data.settings.web_portal_bind.clone();
-                        egui::ComboBox::from_id_salt("portal_bind")
-                            .selected_text(&self.data.settings.web_portal_bind)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.data.settings.web_portal_bind, "localhost".into(), "localhost");
-                                ui.selectable_value(&mut self.data.settings.web_portal_bind, "lan".into(), "lan");
-                            });
-                        if self.data.settings.web_portal_bind != prev_b {
-                            self.settings_dirty = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("New admin password:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.portal_new_password)
-                                .password(true)
-                                .hint_text(if self.data.settings.web_portal_admin_password_hash.is_empty() {
-                                    "Set admin password…"
-                                } else {
-                                    "Password set (enter to change)"
-                                })
-                                .desired_width(220.0),
-                        );
-                        if ui.button("Set password").clicked() {
-                            let pw = self.portal_new_password.trim().to_string();
-                            if pw.len() < 4 {
-                                self.set_toast("Password must be at least 4 characters", true);
-                            } else {
-                                self.data.settings.web_portal_admin_password_hash =
-                                    web_portal::hash_web_portal_password(&pw);
-                                if self.data.settings.web_portal_session_secret.trim().is_empty() {
-                                    self.data.settings.web_portal_session_secret =
-                                        web_portal::generate_session_secret();
-                                }
-                                self.portal_new_password.clear();
-                                self.persist();
-                                self.set_toast("Web portal admin password updated (scrypt)", false);
+            // 8. Web Request Portal
+            nf_section_card(ui, "WEB REQUEST PORTAL", |ui| {
+                if ui
+                    .checkbox(&mut self.data.settings.web_portal_enabled, "Enable Web Request Portal")
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+                ui.add_space(8.0);
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        nf_field_label(ui, "Port & Bind");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(egui::DragValue::new(&mut self.data.settings.web_portal_port).range(1024..=65535))
+                                .changed()
+                            {
+                                self.settings_dirty = true;
                             }
-                        }
+                            let prev_b = self.data.settings.web_portal_bind.clone();
+                            egui::ComboBox::from_id_salt("portal_bind")
+                                .width(120.0)
+                                .selected_text(&self.data.settings.web_portal_bind)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.data.settings.web_portal_bind, "localhost".into(), "localhost");
+                                    ui.selectable_value(&mut self.data.settings.web_portal_bind, "lan".into(), "lan");
+                                });
+                            if self.data.settings.web_portal_bind != prev_b {
+                                self.settings_dirty = true;
+                            }
+                        });
+                    });
+                    cols[1].vertical(|ui| {
+                        nf_field_label(ui, "Admin password (scrypt)");
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 115.0).max(120.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.portal_new_password)
+                                    .password(true)
+                                    .hint_text(if self.data.settings.web_portal_admin_password_hash.is_empty() {
+                                        "Set admin password…"
+                                    } else {
+                                        "Password set (enter to change)"
+                                    })
+                                    .desired_width(w),
+                            );
+                            if ui.button("Set password").clicked() {
+                                do_set_portal_pw = true;
+                            }
+                        });
                     });
                 });
+            });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // FTP Auto-Upload
-            Frame::none()
-                .fill(BG_CARD)
-                .rounding(Rounding::same(6.0))
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.label(RichText::new("FTP AUTO-UPLOAD").strong().color(GOLD));
-                    ui.add_space(6.0);
-                    if ui
-                        .checkbox(&mut self.data.settings.ftp_enabled, "Upload finished downloads via FTP")
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Host:");
-                        if ui.add(egui::TextEdit::singleline(&mut self.data.settings.ftp_host).desired_width(180.0)).changed() {
+            // 9. FTP Auto-Upload
+            nf_section_card(ui, "FTP AUTO-UPLOAD", |ui| {
+                if ui
+                    .checkbox(&mut self.data.settings.ftp_enabled, "Upload finished downloads via FTP")
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+                ui.add_space(8.0);
+                ui.columns(4, |cols| {
+                    cols[0].vertical(|ui| {
+                        nf_field_label(ui, "Host");
+                        if ui.add(egui::TextEdit::singleline(&mut self.data.settings.ftp_host).desired_width(f32::INFINITY)).changed() {
                             self.settings_dirty = true;
                         }
-                        ui.label("Port:");
+                    });
+                    cols[1].vertical(|ui| {
+                        nf_field_label(ui, "Port");
                         if ui.add(egui::DragValue::new(&mut self.data.settings.ftp_port).range(1..=65535)).changed() {
                             self.settings_dirty = true;
                         }
-                        ui.label("User:");
-                        if ui.add(egui::TextEdit::singleline(&mut self.data.settings.ftp_user).desired_width(120.0)).changed() {
-                            self.settings_dirty = true;
-                        }
-                        ui.label("Password:");
-                        if ui.add(egui::TextEdit::singleline(&mut self.data.settings.ftp_password).password(true).desired_width(140.0)).changed() {
+                    });
+                    cols[2].vertical(|ui| {
+                        nf_field_label(ui, "Username");
+                        if ui.add(egui::TextEdit::singleline(&mut self.data.settings.ftp_user).desired_width(f32::INFINITY)).changed() {
                             self.settings_dirty = true;
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Remote base path:");
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.data.settings.ftp_remote_base_path)
-                                    .hint_text("/media/nightfeed")
-                                    .desired_width(260.0),
-                            )
-                            .changed()
-                        {
+                    cols[3].vertical(|ui| {
+                        nf_field_label(ui, "Password");
+                        if ui.add(egui::TextEdit::singleline(&mut self.data.settings.ftp_password).password(true).desired_width(f32::INFINITY)).changed() {
                             self.settings_dirty = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                !self.ftp_testing,
-                                egui::Button::new(if self.ftp_testing { "Testing…" } else { "Test FTP" }),
-                            )
-                            .clicked()
-                        {
-                            let ctx = ui.ctx().clone();
-                            self.test_ftp(&ctx);
                         }
                     });
                 });
+                ui.add_space(8.0);
+                nf_field_label(ui, "Remote base path");
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 96.0).max(160.0);
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.data.settings.ftp_remote_base_path)
+                                .hint_text("/media/nightfeed")
+                                .desired_width(w),
+                        )
+                        .changed()
+                    {
+                        self.settings_dirty = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.ftp_testing,
+                            egui::Button::new(if self.ftp_testing { "Testing…" } else { "Test FTP" }),
+                        )
+                        .clicked()
+                    {
+                        do_test_ftp = true;
+                    }
+                });
+            });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // MCP Server (AI Agent Control)
-            let mcp_st = self.mcp.status();
-            Frame::none()
-                .fill(BG_CARD)
-                .rounding(Rounding::same(6.0))
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.label(RichText::new("MCP SERVER (AI AGENT CONTROL)").strong().color(GOLD));
-                    ui.add_space(6.0);
+            // 10. MCP Server
+            nf_section_card(ui, "MCP SERVER (AI AGENT CONTROL)", |ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .checkbox(
                             &mut self.data.settings.mcp_enabled,
@@ -4372,103 +5034,199 @@ impl NightfeedApp {
                     {
                         self.settings_dirty = true;
                     }
-                    ui.horizontal(|ui| {
-                        ui.label("Port:");
+                    if mcp_st.running {
+                        nf_badge(ui, &format!("Running · {}", mcp_st.url), "online");
+                    } else if mcp_st.enabled {
+                        nf_badge(
+                            ui,
+                            mcp_st.error.as_deref().unwrap_or("Not listening"),
+                            "error",
+                        );
+                    } else {
+                        nf_badge(ui, "Disabled", "ignored");
+                    }
+                });
+                ui.add_space(8.0);
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        nf_field_label(ui, "Port");
                         if ui
                             .add(egui::DragValue::new(&mut self.data.settings.mcp_port).range(1024..=65535))
                             .changed()
                         {
                             self.settings_dirty = true;
                         }
-                        let (lbl, col) = if mcp_st.running {
-                            (format!("Running at {}", mcp_st.url), OK_GREEN)
-                        } else if mcp_st.enabled {
-                            (
-                                mcp_st
-                                    .error
-                                    .unwrap_or_else(|| "Not listening".into()),
-                                WARN_RED,
-                            )
-                        } else {
-                            ("Disabled".into(), TEXT_DIM)
-                        };
-                        ui.label(RichText::new(lbl).size(11.0).color(col));
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Bearer token:");
+                    cols[1].vertical(|ui| {
+                        nf_field_label(ui, "Bearer token");
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.data.settings.mcp_token)
-                                    .desired_width(300.0),
+                                    .desired_width(f32::INFINITY),
                             )
                             .changed()
                         {
                             self.settings_dirty = true;
                         }
-                        if ui.button("Regenerate").clicked() {
-                            self.data.settings.mcp_token = mcp::generate_mcp_token();
-                            self.persist();
-                            self.set_toast("MCP token regenerated", false);
-                        }
-                        if ui.button("Copy config").clicked() {
-                            let snippet = serde_json::json!({
-                                "url": mcp_st.url,
-                                "headers": {
-                                    "Authorization": format!("Bearer {}", self.data.settings.mcp_token.trim())
-                                }
-                            });
-                            ui.output_mut(|o| {
-                                o.copied_text = serde_json::to_string_pretty(&snippet).unwrap_or_default();
-                            });
-                            self.set_toast("Copied MCP HTTP config to clipboard", false);
-                        }
                     });
                 });
-
-            ui.add_space(10.0);
-
-            // Backup & Shared Store Info
-            Frame::none()
-                .fill(BG_CARD)
-                .rounding(Rounding::same(6.0))
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.label(RichText::new("BACKUP & SHARED ELECTRON STORE").strong().color(GOLD));
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!("Store file: {}", store::store_path().display()))
-                            .monospace()
-                            .size(11.0)
-                            .color(TEXT_DIM),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Export backup JSON…").clicked() {
-                            if let Some(dest) = rfd::FileDialog::new()
-                                .set_file_name(format!(
-                                    "nightfeed-backup-{}.json",
-                                    Local::now().format("%Y-%m-%d")
-                                ))
-                                .add_filter("JSON", &["json"])
-                                .save_file()
-                            {
-                                match serde_json::to_string_pretty(&self.data)
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|j| {
-                                        std::fs::write(&dest, j).map_err(|e| e.to_string())
-                                    }) {
-                                    Ok(_) => self.set_toast("Backup exported", false),
-                                    Err(e) => self.set_toast(format!("Export failed: {}", e), true),
-                                }
-                            }
-                        }
-                        if ui.button("Open data folder").clicked() {
-                            let _ = open::that(store::app_data_dir());
-                        }
-                    });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Copy agent config").clicked() {
+                        do_copy_mcp = true;
+                    }
+                    if ui.button("Regenerate token").clicked() {
+                        do_regen_mcp = true;
+                    }
                 });
+            });
+
+            ui.add_space(12.0);
+
+            // 11. Backup & Shared Store Info
+            nf_section_card(ui, "BACKUP & SHARED ELECTRON STORE", |ui| {
+                nf_field_label(ui, "Store file");
+                ui.label(
+                    RichText::new(store::store_path().display().to_string())
+                        .monospace()
+                        .size(12.0)
+                        .color(TEXT_DIM),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Export backup JSON…").clicked() {
+                        do_export_backup = true;
+                    }
+                    if ui.button("Open data folder").clicked() {
+                        let _ = open::that(store::app_data_dir());
+                    }
+                });
+            });
+            ui.add_space(20.0);
         });
+
+        let ctx = ui.ctx().clone();
+        if do_check_updates {
+            self.check_updates(&ctx);
+        }
+        if do_download_update {
+            self.download_update(&ctx);
+        }
+        if let Some(installer) = do_install_update {
+            if let Err(e) = updater::launch_installer_and_exit(&installer) {
+                self.set_toast(format!("Install launch failed: {}", e), true);
+            }
+        }
+        if do_check_ovpn {
+            self.check_openvpn_updates(&ctx);
+        }
+        if do_redetect_ovpn {
+            self.vpn.refresh_openvpn_installation();
+            let st = self.vpn.status();
+            let msg = match st.openvpn_version {
+                Some(v) => format!("Detected OpenVPN v{}", v),
+                None if st.openvpn_found => "Detected OpenVPN".into(),
+                None => "OpenVPN not found on this PC".into(),
+            };
+            self.set_toast(msg, !st.openvpn_found);
+        }
+        if do_download_ovpn {
+            self.download_openvpn_update(&ctx);
+        }
+        if let Some(msi) = do_install_ovpn {
+            if vpn_st.state == VpnConnectionState::Connected
+                || vpn_st.state == VpnConnectionState::Connecting
+            {
+                self.vpn.disconnect();
+            }
+            match vpn::launch_openvpn_installer(&msi) {
+                Ok(()) => self.set_toast(
+                    "OpenVPN installer launched — click Re-detect after setup finishes",
+                    false,
+                ),
+                Err(e) => self.set_toast(format!("Could not launch OpenVPN installer: {}", e), true),
+            }
+        }
+        if do_import_ovpn {
+            if let Some(src) = rfd::FileDialog::new()
+                .add_filter("OpenVPN config", &["ovpn"])
+                .pick_file()
+            {
+                match vpn::import_ovpn_config(&src) {
+                    Ok((dest, name)) => {
+                        self.data.settings.vpn_config_path = dest;
+                        self.data.settings.vpn_config_name = name.clone();
+                        self.persist();
+                        self.set_toast(format!("Imported {}", name), false);
+                    }
+                    Err(e) => self.set_toast(format!("Import failed: {}", e), true),
+                }
+            }
+        }
+        if do_disconnect_ovpn {
+            self.vpn.disconnect();
+        }
+        if do_connect_ovpn {
+            self.persist();
+            self.vpn.connect(self.data.settings.clone());
+        }
+        if do_test_tg {
+            self.test_telegram(&ctx);
+        }
+        if do_test_ftp {
+            self.test_ftp(&ctx);
+        }
+        if do_set_portal_pw {
+            let pw = self.portal_new_password.trim().to_string();
+            if pw.len() < 4 {
+                self.set_toast("Password must be at least 4 characters", true);
+            } else {
+                self.data.settings.web_portal_admin_password_hash =
+                    web_portal::hash_web_portal_password(&pw);
+                if self.data.settings.web_portal_session_secret.trim().is_empty() {
+                    self.data.settings.web_portal_session_secret =
+                        web_portal::generate_session_secret();
+                }
+                self.portal_new_password.clear();
+                self.persist();
+                self.set_toast("Web portal admin password updated (scrypt)", false);
+            }
+        }
+        if do_regen_mcp {
+            self.data.settings.mcp_token = mcp::generate_mcp_token();
+            self.persist();
+            self.set_toast("MCP token regenerated", false);
+        }
+        if do_copy_mcp {
+            let snippet = serde_json::json!({
+                "url": mcp_st.url,
+                "headers": {
+                    "Authorization": format!("Bearer {}", self.data.settings.mcp_token.trim())
+                }
+            });
+            ui.output_mut(|o| {
+                o.copied_text = serde_json::to_string_pretty(&snippet).unwrap_or_default();
+            });
+            self.set_toast("Copied MCP HTTP config to clipboard", false);
+        }
+        if do_export_backup {
+            if let Some(dest) = rfd::FileDialog::new()
+                .set_file_name(format!(
+                    "nightfeed-backup-{}.json",
+                    Local::now().format("%Y-%m-%d")
+                ))
+                .add_filter("JSON", &["json"])
+                .save_file()
+            {
+                match serde_json::to_string_pretty(&self.data)
+                    .map_err(|e| e.to_string())
+                    .and_then(|j| std::fs::write(&dest, j).map_err(|e| e.to_string()))
+                {
+                    Ok(_) => self.set_toast("Backup exported", false),
+                    Err(e) => self.set_toast(format!("Export failed: {}", e), true),
+                }
+            }
+        }
     }
 
     fn render_logs(&mut self, ui: &mut Ui) {
@@ -4544,7 +5302,7 @@ impl eframe::App for NightfeedApp {
         }
 
         egui::CentralPanel::default()
-            .frame(Frame::none().fill(BG_MAIN).inner_margin(egui::Margin::same(18.0)))
+            .frame(Frame::none().fill(BG_MAIN).inner_margin(egui::Margin::symmetric(24.0, 20.0)))
             .show(ctx, |ui| {
                 if let Some((ref msg, is_err)) = self.toast.clone() {
                     Frame::none()
