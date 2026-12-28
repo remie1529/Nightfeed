@@ -11,6 +11,12 @@ const VIDEO_EXTS: &[&str] = &["mkv", "mp4", "avi", "m4v", "wmv", "ts", "mov", "w
 /// Resolve Nightfeed's shared data folder (`%APPDATA%\Nightfeed` on Windows)
 /// so Stable (Electron) and Beta (Rust) share the exact same library, settings, posters, and logs.
 pub fn app_data_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("NIGHTFEED_DATA_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     if let Some(base) = BaseDirs::new() {
         let nightfeed = base.config_dir().join("Nightfeed");
         if nightfeed.join("torrent-data.json").exists() {
@@ -43,8 +49,8 @@ pub fn load_app_data() -> Result<AppData> {
         return Ok(AppData::default());
     }
     let raw = fs::read_to_string(&p).with_context(|| format!("Failed reading {}", p.display()))?;
-    let mut data: AppData =
-        serde_json::from_str(&raw).with_context(|| format!("Failed parsing {}", p.display()))?;
+    let mut data: AppData = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .with_context(|| format!("Failed parsing {}", p.display()))?;
     normalize_settings(&mut data.settings);
     Ok(data)
 }
