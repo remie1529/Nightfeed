@@ -27,6 +27,7 @@ pub async fn tcp_connect<'a>(
     };
     let sref = SockRef::from(&sock);
 
+    #[cfg(not(windows))]
     if let Some(bd) = opts.bind_device {
         bd.bind_sref(&sref, addr.is_ipv6())?;
     }
@@ -57,5 +58,28 @@ pub async fn tcp_connect<'a>(
         sref.bind(&bind_addr.into()).map_err(Error::Bind)?;
     }
 
+    // Windows: set IP_UNICAST_IF AFTER bind(), immediately before connect()
+    // (matches Electron unicast-if.ts).
+    #[cfg(windows)]
+    if let Some(bd) = opts.bind_device {
+        bd.bind_sref(&sref, addr.is_ipv6())?;
+    }
+
+    sock.connect(addr).await.map_err(Error::Connect)
+}
+
+/// Diagnostic helper on Windows: connects using ONLY `IP_UNICAST_IF` (no explicit local IP bind).
+#[cfg(windows)]
+pub async fn tcp_connect_unicast_if_only(
+    addr: SocketAddr,
+    bd: &BindDevice,
+) -> crate::Result<tokio::net::TcpStream> {
+    let sock = if addr.is_ipv6() {
+        tokio::net::TcpSocket::new_v6().map_err(Error::SocketNew)?
+    } else {
+        tokio::net::TcpSocket::new_v4().map_err(Error::SocketNew)?
+    };
+    let sref = SockRef::from(&sock);
+    bd.bind_sref(&sref, addr.is_ipv6())?;
     sock.connect(addr).await.map_err(Error::Connect)
 }

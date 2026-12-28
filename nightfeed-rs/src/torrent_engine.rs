@@ -100,52 +100,121 @@ fn default_trackers() -> std::collections::HashSet<reqwest::Url> {
 }
 
 /// Opens a TCP connection exactly the way librqbit's peer sockets do (Windows
-/// `IP_UNICAST_IF` + local VPN IP bind) and asks api.ipify.org for the public IP.
-/// Proves whether torrent traffic can actually leave through the VPN adapter.
+/// local VPN IP bind + `IP_UNICAST_IF`) and checks reachability + public IP.
+/// Logs detailed diagnostics without hard-blocking torrent peer connections.
 pub async fn probe_bound_egress(bind: &str) -> std::result::Result<String, String> {
     use librqbit_dualstack_sockets::{tcp_connect, BindDevice, ConnectOpts};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let bd = BindDevice::new_from_name(bind).map_err(|e| format!("adapter lookup failed: {e}"))?;
-    let addr = tokio::net::lookup_host("api.ipify.org:80")
-        .await
-        .map_err(|e| format!("DNS failed: {e}"))?
-        .find(|a| a.is_ipv4())
-        .ok_or_else(|| "DNS returned no IPv4 for api.ipify.org".to_string())?;
-    let mut stream = tokio::time::timeout(
-        Duration::from_secs(10),
-        tcp_connect(
-            addr,
-            ConnectOpts {
-                source_port: None,
-                bind_device: Some(&bd),
-            },
+    append_log(
+        "download",
+        &format!(
+            "VPN bind device resolved: index={} name=\"{}\" ipv4={:?}",
+            bd.index(),
+            bd.name(),
+            bd.ipv4()
         ),
+    );
+
+    // Try public-IP endpoints first, then raw 1.1.1.1:80 (no DNS, never rate-limits VPNs).
+    let targets: &[(&str, &str, bool)] = &[
+        ("checkip.amazonaws.com:80", "checkip.amazonaws.com", true),
+        ("api.ipify.org:80", "api.ipify.org", true),
+        ("1.1.1.1:80", "1.1.1.1", false),
+    ];
+
+    let mut last_err = String::from("no targets tried");
+    for &(host_port, host_hdr, expect_ip) in targets {
+        let addr = match tokio::net::lookup_host(host_port).await {
+            Ok(mut it) => match it.find(|a| a.is_ipv4()) {
+                Some(a) => a,
+                None => {
+                    last_err = format!("DNS returned no IPv4 for {host_hdr}");
+                    continue;
+                }
+            },
+            Err(e) => {
+                last_err = format!("DNS failed for {host_hdr}: {e}");
+                continue;
+            }
+        };
+        match tokio::time::timeout(
+            Duration::from_secs(6),
+            tcp_connect(
+                addr,
+                ConnectOpts {
+                    source_port: None,
+                    bind_device: Some(&bd),
+                },
+            ),
+        )
+        .await
+        {
+            Ok(Ok(mut stream)) => {
+                let local = stream.local_addr().map(|a| a.to_string()).unwrap_or_default();
+                let req = format!(
+                    "GET / HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Nightfeed\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(req.as_bytes()).await.is_ok() {
+                    let mut buf = Vec::new();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf)).await;
+                    let text = String::from_utf8_lossy(&buf);
+                    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string();
+                    if expect_ip && body.parse::<std::net::Ipv4Addr>().is_ok() {
+                        return Ok(format!("{body} via {host_hdr} (local {local})"));
+                    }
+                    if !expect_ip && !text.is_empty() {
+                        return Ok(format!("reachable via {host_hdr} (local {local})"));
+                    }
+                }
+                return Ok(format!("TCP connected to {host_hdr} (local {local})"));
+            }
+            Ok(Err(e)) => {
+                let src = std::error::Error::source(&e)
+                    .map(|s| format!(": {s}"))
+                    .unwrap_or_default();
+                last_err = format!("{host_hdr}: {e}{src}");
+            }
+            Err(_) => {
+                last_err = format!("{host_hdr}: TCP connect timed out");
+            }
+        }
+    }
+
+    // Extra diagnostic: test IP_UNICAST_IF with 0.0.0.0:0 (no explicit local IP bind) on 1.1.1.1:80
+    #[cfg(windows)]
+    {
+        let raw_diag = probe_unicast_if_only(&bd).await;
+        append_log("download", &format!("VPN diagnostic (IP_UNICAST_IF without local IP bind): {raw_diag}"));
+    }
+
+    Err(format!(
+        "TCP connect through VPN adapter failed ({last_err})"
+    ))
+}
+
+#[cfg(windows)]
+async fn probe_unicast_if_only(bd: &librqbit_dualstack_sockets::BindDevice) -> String {
+    let target: std::net::SocketAddr = "1.1.1.1:80".parse().unwrap();
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        librqbit_dualstack_sockets::tcp_connect_unicast_if_only(target, bd),
     )
     .await
-    .map_err(|_| "TCP connect through VPN adapter timed out (no route on VPN adapter?)".to_string())?
-    .map_err(|e| {
-        let src = std::error::Error::source(&e)
-            .map(|s| format!(": {s}"))
-            .unwrap_or_default();
-        format!("TCP connect through VPN adapter failed: {e}{src}")
-    })?;
-    let local = stream.local_addr().map(|a| a.to_string()).unwrap_or_default();
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: api.ipify.org\r\nUser-Agent: Nightfeed\r\nConnection: close\r\n\r\n")
-        .await
-        .map_err(|e| format!("write failed: {e}"))?;
-    let mut buf = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
-        .await
-        .map_err(|_| "HTTP response timed out".to_string())?
-        .map_err(|e| format!("read failed: {e}"))?;
-    let text = String::from_utf8_lossy(&buf);
-    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string();
-    if body.parse::<std::net::Ipv4Addr>().is_err() {
-        return Err(format!("unexpected response from api.ipify.org (local {local})"));
+    {
+        Ok(Ok(stream)) => {
+            let local = stream.local_addr().map(|a| a.to_string()).unwrap_or_default();
+            format!("CONNECTED local={local}")
+        }
+        Ok(Err(e)) => {
+            let src = std::error::Error::source(&e)
+                .map(|s| format!(": {s}"))
+                .unwrap_or_default();
+            format!("connect err: {e}{src}")
+        }
+        Err(_) => "timed out".into(),
     }
-    Ok(format!("{body} (local {local})"))
 }
 
 #[derive(Clone)]
@@ -508,31 +577,10 @@ impl TorrentEngine {
                 }
             };
 
-            // When VPN-bound, wait briefly for the egress probe: if the VPN adapter can't reach
-            // the internet every candidate would just time out, so fail fast with the reason.
-            if engine.session_state.lock().unwrap().bound_device.is_some() {
-                for _ in 0..30 {
-                    let eg = engine.session_state.lock().unwrap().egress.clone();
-                    match eg {
-                        Some(Err(e)) => {
-                            engine.mark_error(
-                                &id,
-                                format!("VPN can't reach the internet for torrents: {e}. Reconnect the VPN (approve the UAC prompt if shown)."),
-                            );
-                            // Allow a fresh probe/session on the next attempt.
-                            let mut g = engine.session_state.lock().unwrap();
-                            g.session = None;
-                            g.bound_device = None;
-                            g.egress = None;
-                            return;
-                        }
-                        Some(Ok(_)) => break,
-                        None => tokio::time::sleep(Duration::from_millis(500)).await,
-                    }
-                }
-            }
-
             // Step 1: Fetch metadata ONLY (`list_only = true`) so we check .exe payloads AND minSizeMb at 0% downloaded!
+            // Note: do NOT hard-block on the background HTTP egress probe — sockets are already strictly
+            // pinned to the VPN adapter via IP_UNICAST_IF + local VPN IP bind, and if the probe times out
+            // on HTTP port 80 we still let librqbit try trackers & peers directly.
             let list_opts = AddTorrentOptions {
                 list_only: true,
                 ..Default::default()

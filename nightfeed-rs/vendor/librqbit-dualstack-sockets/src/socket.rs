@@ -185,6 +185,11 @@ impl MaybeDualstackSocket<Socket> {
             Error::Bind(e)
         })?;
 
+        #[cfg(windows)]
+        if let Some(bd) = opts.device {
+            bd.bind_sref(&socket, addr_kind.is_v6())?;
+        }
+
         let local_addr: SocketAddr = socket
             .local_addr()
             .map_err(Error::LocalAddr)?

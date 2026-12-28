@@ -387,7 +387,12 @@ fn apply_windows_split_tunnel(vpn_ip: &str, gateway: Option<&str>) {
     let _ = fs::create_dir_all(&dir);
     let ip_file = dir.join("split-ip.txt");
     let script_file = dir.join("split-tunnel.ps1");
+    let vbs_file = dir.join("split-tunnel-hidden.vbs");
     let _ = fs::write(&ip_file, format!("{}\n{}\n", vpn_ip.trim(), gateway.unwrap_or("").trim()));
+    {
+        let vbs = "Set sh = CreateObject(\"WScript.Shell\")\r\nps1 = Left(WScript.ScriptFullName, InStrRev(WScript.ScriptFullName, \"\\\")) & \"split-tunnel.ps1\"\r\nsh.Run \"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"\"\" & ps1 & \"\"\"\", 0, True\r\n";
+        let _ = fs::write(&vbs_file, vbs);
+    }
     {
         let ps = r#"$ErrorActionPreference = 'SilentlyContinue'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -429,18 +434,23 @@ Set-NetIPInterface -InterfaceIndex $if -AddressFamily IPv4 -WeakHostSend Enabled
         let _ = fs::write(&script_file, ps);
     }
 
-    // Try running directly first (succeeds immediately if elevated)
-    let mut direct = Command::new("powershell.exe");
-    direct.args([
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        &script_file.to_string_lossy(),
-    ]);
-    #[cfg(windows)]
-    direct.creation_flags(CREATE_NO_WINDOW);
-    let _ = direct.output();
+    // Try running directly first (only when already elevated — avoids pointless extra spawn)
+    if process_is_elevated() {
+        let mut direct = Command::new("powershell.exe");
+        direct.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            &script_file.to_string_lossy(),
+        ]);
+        #[cfg(windows)]
+        direct.creation_flags(CREATE_NO_WINDOW);
+        let _ = direct.output();
+        return;
+    }
 
     // Trigger pre-registered NightfeedSplitTunnel scheduled task (elevated, zero UAC prompt!)
     if split_task_exists() {
@@ -450,6 +460,28 @@ Set-NetIPInterface -InterfaceIndex $if -AddressFamily IPv4 -WeakHostSend Enabled
         run.creation_flags(CREATE_NO_WINDOW);
         let _ = run.output();
     }
+}
+
+fn split_task_uses_console() -> bool {
+    let mut q = Command::new("schtasks");
+    q.args(["/Query", "/TN", "NightfeedSplitTunnel", "/XML"]);
+    #[cfg(windows)]
+    q.creation_flags(CREATE_NO_WINDOW);
+    if let Ok(out) = q.output() {
+        if out.status.success() {
+            let xml = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            return xml.contains("powershell") && !xml.contains("wscript");
+        }
+    }
+    false
+}
+
+fn split_tunnel_already_ok(if_idx: u32) -> bool {
+    let out = hidden_ps(&format!(
+        "$if = {}; $nic = Get-NetIPInterface -InterfaceIndex $if -AddressFamily IPv4 -ErrorAction SilentlyContinue; $def = Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1; $hijack = Get-NetRoute -InterfaceIndex $if -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/1','128.0.0.0/1' -ErrorAction SilentlyContinue; $badLan = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {{ $_.InterfaceIndex -ne $if }} | ForEach-Object {{ Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue }} | Where-Object {{ $_.WeakHostSend -eq 'Enabled' }}; if ($nic -and $nic.InterfaceMetric -ge 4000 -and $def -and $def.RouteMetric -ge 4000 -and -not $hijack -and -not $badLan) {{ 'OK' }}",
+        if_idx
+    ));
+    matches!(out.as_deref(), Some("OK"))
 }
 
 fn hidden_ps(script: &str) -> Option<String> {
@@ -492,25 +524,29 @@ fn vpn_default_route(if_idx: u32) -> Option<String> {
     }
 }
 
-/// One-time registration of the elevated `NightfeedSplitTunnel` task (identical to Electron).
-/// Shows a single UAC prompt; afterwards route fixes run silently on every connect.
+/// One-time registration of the elevated `NightfeedSplitTunnel` task using windowless
+/// `wscript.exe` so future VPN connects run with ZERO UAC prompts and ZERO flashing consoles.
 fn register_split_task_elevated() {
     let dir = vpn_dir();
     let ps1 = dir.join("split-tunnel.ps1");
+    let vbs = dir.join("split-tunnel-hidden.vbs");
     let install = dir.join("install-split.ps1");
+    let vbs_body = "Set sh = CreateObject(\"WScript.Shell\")\r\nps1 = Left(WScript.ScriptFullName, InStrRev(WScript.ScriptFullName, \"\\\")) & \"split-tunnel.ps1\"\r\nsh.Run \"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"\"\" & ps1 & \"\"\"\", 0, True\r\n";
+    let _ = fs::write(&vbs, vbs_body);
     let ps1_s = ps1.to_string_lossy().replace('\'', "''");
+    let vbs_s = vbs.to_string_lossy().replace('\'', "''");
     let script = format!(
-        "$ps1 = '{ps1_s}'\r\n& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1\r\n$task = 'NightfeedSplitTunnel'\r\n$arg = '-NoProfile -ExecutionPolicy Bypass -File \"' + $ps1 + '\"'\r\n$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg\r\n$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest\r\n$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable\r\nRegister-ScheduledTask -TaskName $task -Action $action -Principal $principal -Settings $settings -Force | Out-Null\r\n"
+        "$ps1 = '{ps1_s}'\r\n$vbs = '{vbs_s}'\r\n& powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $ps1\r\n$task = 'NightfeedSplitTunnel'\r\n$arg = '//B //Nologo \"' + $vbs + '\"'\r\n$action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument $arg\r\n$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest\r\n$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable\r\nRegister-ScheduledTask -TaskName $task -Action $action -Principal $principal -Settings $settings -Force | Out-Null\r\n"
     );
     if fs::write(&install, script).is_err() {
         return;
     }
     let install_s = install.to_string_lossy().replace('\'', "''");
     if process_is_elevated() {
-        let _ = hidden_ps(&format!("& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '{install_s}'"));
+        let _ = hidden_ps(&format!("& powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File '{install_s}'"));
     } else {
         let _ = hidden_ps(&format!(
-            "Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{install_s}') -Verb RunAs -WindowStyle Hidden -Wait"
+            "Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','{install_s}') -Verb RunAs -WindowStyle Hidden -Wait"
         ));
     }
 }
@@ -886,10 +922,31 @@ async fn split_tunnel_watchdog(
     log_p: PathBuf,
 ) {
     let same_gen = |inner: &Arc<Mutex<VpnInner>>| inner.lock().unwrap().generation == gen;
+
+    // Upgrade legacy console-flashing powershell.exe task to windowless wscript.exe once.
+    if tokio::task::spawn_blocking(split_task_uses_console).await.unwrap_or(false) {
+        append_log("vpn", "Upgrading NightfeedSplitTunnel task to silent mode (one-time UAC prompt)");
+        let ip2 = ip.clone();
+        let log2 = log_p.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let gw = parse_gateway_from_log(&fs::read_to_string(&log2).unwrap_or_default());
+            apply_windows_split_tunnel(&ip2, gw.as_deref());
+            register_split_task_elevated();
+        })
+        .await;
+    }
+
     for secs in [1u64, 2, 5] {
         tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
         if !same_gen(&inner) {
             return;
+        }
+        // Skip redundant task runs once route, metric, and LAN WeakHostSend are already set.
+        if tokio::task::spawn_blocking(move || split_tunnel_already_ok(if_idx))
+            .await
+            .unwrap_or(false)
+        {
+            continue;
         }
         let ip2 = ip.clone();
         let log2 = log_p.clone();
