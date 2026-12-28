@@ -91,8 +91,9 @@ pub async fn check_for_updates(channel: &str) -> Result<UpdateCheckResult> {
         return Ok(UpdateCheckResult::Available(info));
     }
 
-    // Beta channel: inspect recent releases for the newest beta prerelease with `beta.yml`.
-    let api_url = format!("https://api.github.com/repos/{}/releases?per_page=15", REPO);
+    // Beta channel: GitHub's /releases API can sort tags lexicographically ("beta.9" before "beta.10"),
+    // so scan all recent beta prereleases and pick the highest semver version with a valid `beta.yml`.
+    let api_url = format!("https://api.github.com/repos/{}/releases?per_page=30", REPO);
     let releases: Vec<Value> = client
         .get(&api_url)
         .header("Accept", "application/vnd.github+json")
@@ -102,6 +103,7 @@ pub async fn check_for_updates(channel: &str) -> Result<UpdateCheckResult> {
         .json()
         .await?;
 
+    let mut candidates: Vec<(Option<Version>, String)> = Vec::new();
     for rel in releases {
         if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
             continue;
@@ -113,10 +115,16 @@ pub async fn check_for_updates(channel: &str) -> Result<UpdateCheckResult> {
         if !is_pre || !tag.to_ascii_lowercase().contains("beta") {
             continue;
         }
+        let ver = Version::parse(tag.trim_start_matches('v')).ok();
+        candidates.push((ver, tag.to_string()));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_, tag) in candidates {
         let yml_url = format!(
             "https://github.com/{}/releases/download/{}/beta.yml",
             REPO,
-            urlencoding::encode(tag)
+            urlencoding::encode(&tag)
         );
         let Ok(resp) = client.get(&yml_url).send().await else {
             continue;
@@ -125,7 +133,7 @@ pub async fn check_for_updates(channel: &str) -> Result<UpdateCheckResult> {
             continue;
         }
         let yml = resp.text().await?;
-        let info = parse_update_yml(&yml, tag, "beta")?;
+        let info = parse_update_yml(&yml, &tag, "beta")?;
         if let Ok(remote) = Version::parse(&info.version) {
             if remote > current {
                 return Ok(UpdateCheckResult::Available(info));
