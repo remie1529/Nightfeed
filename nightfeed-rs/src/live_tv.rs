@@ -3,7 +3,7 @@
 //! Never binds sockets to the torrent VPN interface.
 
 use crate::store::{app_data_dir, append_log};
-use crate::types::{AppSettings, LiveTvChannel, LiveTvStatus, Movie, Show};
+use crate::types::{AppSettings, LiveTvChannel, LiveTvStatus, LiveTvTestResult, Movie, Show};
 use anyhow::{anyhow, Context, Result};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, State};
@@ -1224,7 +1224,7 @@ fn safe_channel_id(raw: &str) -> Option<String> {
     }
 }
 
-fn find_icon_file(id: &str) -> Option<PathBuf> {
+pub fn find_icon_file(id: &str) -> Option<PathBuf> {
     let safe = safe_channel_id(id)?;
     let dir = icon_dir();
     let entries = std::fs::read_dir(&dir).ok()?;
@@ -1235,6 +1235,33 @@ fn find_icon_file(id: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Copy a user-selected local icon image into `%APPDATA%\Nightfeed\live-tv-icons\<safe_id>.<ext>`
+/// matching Electron's exact icon storage so Plex serves it over `/icon/<id>.png`.
+pub fn save_channel_icon_file(channel_id: &str, src: &Path) -> Result<String> {
+    let safe = safe_channel_id(channel_id)
+        .ok_or_else(|| anyhow!("Invalid channel id for icon storage"))?;
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"))
+        .unwrap_or_else(|| "png".into());
+    let dir = icon_dir();
+    std::fs::create_dir_all(&dir)?;
+    // Remove previous icon variants for this channel id
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == safe || name.starts_with(&format!("{}.", safe)) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let dest = dir.join(format!("{}.{}", safe, ext));
+    std::fs::copy(src, &dest).with_context(|| format!("Failed copying icon to {}", dest.display()))?;
+    Ok(dest.to_string_lossy().to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1653,6 +1680,166 @@ impl LiveTvManager {
         }
     }
 
+    pub fn clear_error(&self) {
+        self.set_last_error(None);
+    }
+
+    pub fn epg_options(&self) -> Vec<(String, String)> {
+        self.shared.read().unwrap().xmltv_channels.clone()
+    }
+
+    pub async fn test_channel(&self, channel_id: &str) -> LiveTvTestResult {
+        let started = std::time::Instant::now();
+        let (ch_opt, settings, ff_path, hw_enc, shows, movies, dur_cache) = {
+            let st = self.shared.read().unwrap();
+            (
+                st.lineup.iter().find(|c| c.id == channel_id).cloned(),
+                st.settings.clone(),
+                st.ffmpeg_path.clone(),
+                st.hw_encoder.clone().unwrap_or_else(|| "libx264".into()),
+                st.shows.clone(),
+                st.movies.clone(),
+                st.dur_cache.clone(),
+            )
+        };
+        let Some(ch) = ch_opt else {
+            return LiveTvTestResult {
+                ok: false,
+                latency_ms: 0,
+                detail: "Channel not found".into(),
+            };
+        };
+
+        if is_library_channel(&ch) {
+            let now_ms = Utc::now().timestamp_millis();
+            let days = settings.live_tv_fake_epg_days.clamp(1, 7);
+            let dur_map = dur_cache.lock().unwrap().clone();
+            let Some(slot) = current_library_slot(&ch, &shows, &movies, &dur_map, days, now_ms)
+            else {
+                return LiveTvTestResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    detail: "No downloaded movies or episodes match this channel".into(),
+                };
+            };
+            if !Path::new(&slot.path).is_file() {
+                let fname = Path::new(&slot.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&slot.path);
+                return LiveTvTestResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    detail: format!("File missing: {}", fname),
+                };
+            }
+            let mode_info = if let Some(ff) = ff_path {
+                let probe = probe_media(&ff, &slot.path, &dur_cache).await;
+                let mpegts_audio = matches!(
+                    probe.audio.as_str(),
+                    "aac" | "ac3" | "eac3" | "mp2" | "mp3" | ""
+                );
+                if probe.video == "h264" && mpegts_audio {
+                    "direct copy".to_string()
+                } else if probe.video == "h264" {
+                    format!(
+                        "video copy + AAC ({})",
+                        if probe.audio.is_empty() {
+                            "audio"
+                        } else {
+                            &probe.audio
+                        }
+                    )
+                } else if !probe.video.is_empty() {
+                    format!("{} → {}", probe.video, hw_enc)
+                } else {
+                    hw_enc
+                }
+            } else {
+                "ffmpeg not found".into()
+            };
+            return LiveTvTestResult {
+                ok: true,
+                latency_ms: started.elapsed().as_millis() as u64,
+                detail: format!("{} ({})", slot.title, mode_info),
+            };
+        }
+
+        let (url, mut extra_headers) = parse_stream_target(&ch.url);
+        if url.is_empty() {
+            return LiveTvTestResult {
+                ok: false,
+                latency_ms: 0,
+                detail: "Empty stream URL".into(),
+            };
+        }
+        let ua = extra_headers
+            .remove("User-Agent")
+            .unwrap_or_else(|| {
+                if settings.live_tv_user_agent.trim().is_empty() {
+                    DEFAULT_UA.into()
+                } else {
+                    settings.live_tv_user_agent.clone()
+                }
+            });
+        let timeout_ms = settings.live_tv_buffer_timeout_ms.clamp(2000, 8000);
+        let client = match reqwest::Client::builder()
+            .user_agent(&ua)
+            .danger_accept_invalid_certs(true)
+            .timeout(std::time::Duration::from_millis(timeout_ms))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return LiveTvTestResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    detail: format!("HTTP client error: {}", e),
+                };
+            }
+        };
+        let mut req = client.get(&url);
+        for (k, v) in &extra_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let ok = (200..400).contains(&status);
+                let detail = if ok {
+                    if ct.is_empty() {
+                        format!("HTTP {} ({}ms)", status, latency_ms)
+                    } else {
+                        format!("HTTP {} · {} ({}ms)", status, ct, latency_ms)
+                    }
+                } else {
+                    format!("Provider HTTP {} ({}ms)", status, latency_ms)
+                };
+                LiveTvTestResult {
+                    ok,
+                    latency_ms,
+                    detail,
+                }
+            }
+            Err(e) => LiveTvTestResult {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                detail: e.to_string(),
+            },
+        }
+    }
+
     pub fn status(&self) -> LiveTvStatus {
         let st = self.shared.read().unwrap();
         let host = if st.settings.live_tv_bind == "localhost" {
@@ -1667,6 +1854,19 @@ impl LiveTvManager {
         };
         let base = format!("http://{}:{}", host, port);
         let enabled_count = st.lineup.iter().filter(|c| c.enabled).count();
+        let days = st.settings.live_tv_fake_epg_days.clamp(1, 7);
+        let now_ms = Utc::now().timestamp_millis();
+        let dur_map = st.dur_cache.lock().unwrap().clone();
+        let mut library_now_playing = HashMap::new();
+        for ch in &st.lineup {
+            if is_library_channel(ch) {
+                if let Some(slot) =
+                    current_library_slot(ch, &st.shows, &st.movies, &dur_map, days, now_ms)
+                {
+                    library_now_playing.insert(ch.id.clone(), slot.title);
+                }
+            }
+        }
         LiveTvStatus {
             enabled: st.settings.live_tv_enabled,
             listening: st.listening,
@@ -1679,6 +1879,7 @@ impl LiveTvManager {
                 .map(|p| p.to_string_lossy().to_string()),
             hw_encoder: st.hw_encoder.clone(),
             epg_channel_count: st.xmltv_channels.len(),
+            library_now_playing,
             tuners: st.settings.live_tv_tuners.max(1),
             tuners_in_use: st.active_tuners.len(),
             channel_count: st.lineup.len(),

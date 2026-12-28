@@ -105,6 +105,17 @@ impl PosterCache {
         }
     }
 
+    pub fn invalidate(&mut self, raw_url: &str) {
+        let sized = size_poster_url(raw_url, false);
+        self.textures.remove(&sized);
+        self.in_flight.remove(&sized);
+        self.failed.remove(&sized);
+        let sized_w = size_poster_url(raw_url, true);
+        self.textures.remove(&sized_w);
+        self.in_flight.remove(&sized_w);
+        self.failed.remove(&sized_w);
+    }
+
     pub fn get_or_request(&mut self, ctx: &Context, raw_url: &str, wide: bool) -> Option<&TextureHandle> {
         let sized = size_poster_url(raw_url, wide);
         if sized.is_empty() || self.failed.contains(&sized) {
@@ -135,6 +146,15 @@ async fn fetch_or_load_image(
     sem: Arc<Semaphore>,
     url: &str,
 ) -> Option<ColorImage> {
+    // Support local icon / artwork files directly (e.g. Live TV custom channel icons)
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        let path = PathBuf::from(url);
+        let bytes = fs::read(&path).ok()?;
+        return tokio::task::spawn_blocking(move || decode_poster(&bytes))
+            .await
+            .ok()
+            .flatten();
+    }
     let dest = cache_file_for(url);
     let bytes = if let Ok(b) = fs::read(&dest) {
         if b.len() > 40 {

@@ -157,6 +157,12 @@ pub struct AppSettings {
     #[serde(default = "default_true", rename = "autoDownload", alias = "autoDownloadEnabled")]
     pub auto_download_enabled: bool,
     #[serde(default)]
+    pub auto_download_delay_minutes: u64,
+    #[serde(default)]
+    pub launch_on_startup: bool,
+    #[serde(default)]
+    pub restart_on_crash: bool,
+    #[serde(default)]
     pub torrent_sources: TorrentSources,
     #[serde(default = "default_jackett_url")]
     pub jackett_url: String,
@@ -394,6 +400,9 @@ impl Default for AppSettings {
             min_size_mb_movie_2160p: 2000,
             refresh_interval_minutes: 60,
             auto_download_enabled: true,
+            auto_download_delay_minutes: 0,
+            launch_on_startup: false,
+            restart_on_crash: false,
             torrent_sources: TorrentSources::default(),
             jackett_url: default_jackett_url(),
             jackett_api_key: String::new(),
@@ -727,6 +736,7 @@ pub struct LiveTvStatus {
     pub ffmpeg_path: Option<String>,
     pub hw_encoder: Option<String>,
     pub epg_channel_count: usize,
+    pub library_now_playing: HashMap<String, String>,
     pub tuners: usize,
     pub tuners_in_use: usize,
     pub channel_count: usize,
@@ -736,6 +746,14 @@ pub struct LiveTvStatus {
     pub tuner_url: String,
     pub xmltv_url: String,
     pub active: Vec<(i32, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveTvTestResult {
+    pub ok: bool,
+    #[allow(dead_code)]
+    pub latency_ms: u64,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Default)]

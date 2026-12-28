@@ -6,7 +6,7 @@ use egui::{
     epaint::{Mesh, RectShape, Vertex},
     pos2, Align, Color32, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout, Margin,
     Painter, Pos2, Rect, RichText, Rounding, Shadow, Shape, Stroke, TextStyle, TextureId, Ui,
-    UiBuilder, Vec2, Visuals,
+    Vec2, Visuals,
 };
 
 // Core surfaces (Warm Obsidian hierarchy)
@@ -447,30 +447,6 @@ pub fn draw_nav_icon(painter: &Painter, center: Pos2, icon: NavIcon, color: Colo
     }
 }
 
-/// Crisp vector-drawn chevron for collapsible accordions.
-pub fn draw_chevron(painter: &Painter, center: Pos2, down: bool, color: Color32) {
-    let s = Stroke::new(1.5_f32, color);
-    if down {
-        painter.line_segment(
-            [pos2(center.x - 4.0, center.y - 2.0), pos2(center.x, center.y + 2.2)],
-            s,
-        );
-        painter.line_segment(
-            [pos2(center.x + 4.0, center.y - 2.0), pos2(center.x, center.y + 2.2)],
-            s,
-        );
-    } else {
-        painter.line_segment(
-            [pos2(center.x - 2.0, center.y - 4.0), pos2(center.x + 2.2, center.y)],
-            s,
-        );
-        painter.line_segment(
-            [pos2(center.x - 2.0, center.y + 4.0), pos2(center.x + 2.2, center.y)],
-            s,
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Reusable High-Craft Nightfeed UI Components
 // ---------------------------------------------------------------------------
@@ -506,87 +482,6 @@ pub fn input_singleline<'a>(
         .hint_text(hint)
         .margin(Margin::symmetric(10.0, 7.0))
         .desired_width(width)
-}
-
-/// Clean collapsible Settings accordion matching Electron `.settings-fold`, with a live
-/// right-aligned status pill and crisp vector chevron right in the header bar.
-pub fn collapsible_section(
-    ui: &mut Ui,
-    id_salt: &str,
-    title: &str,
-    default_open: bool,
-    status_pill: Option<(&str, &str)>,
-    add_contents: impl FnOnce(&mut Ui),
-) {
-    let id = ui.make_persistent_id(id_salt);
-    let mut open = ui.data_mut(|d| d.get_temp::<bool>(id).unwrap_or(default_open));
-    let w = ui.available_width();
-
-    Frame::none()
-        .fill(BG_CARD)
-        .rounding(Rounding::same(10.0))
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .inner_margin(0.0)
-        .show(ui, |ui| {
-            ui.set_width(w);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let (h_rect, h_resp) =
-                    ui.allocate_exact_size(Vec2::new(w, 46.0), egui::Sense::click());
-                if h_resp.hovered() {
-                    ui.painter().rect_filled(
-                        h_rect,
-                        Rounding {
-                            nw: 10.0,
-                            ne: 10.0,
-                            sw: if open { 0.0 } else { 10.0 },
-                            se: if open { 0.0 } else { 10.0 },
-                        },
-                        BG_ROW_HOVER,
-                    );
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if h_resp.clicked() {
-                    open = !open;
-                    ui.data_mut(|d| d.insert_temp(id, open));
-                }
-
-                // Header title + optional live status pill + crisp vector chevron
-                let inner_rect = h_rect.shrink2(Vec2::new(18.0, 0.0));
-                ui.allocate_new_ui(UiBuilder::new().max_rect(inner_rect), |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.label(
-                            RichText::new(title)
-                                .family(font_bold())
-                                .size(11.5)
-                                .color(GOLD),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (chev_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(16.0, 16.0), egui::Sense::hover());
-                            draw_chevron(ui.painter(), chev_rect.center(), open, TEXT_MUTED);
-                            if let Some((pill_txt, pill_kind)) = status_pill {
-                                ui.add_space(10.0);
-                                badge(ui, pill_txt, pill_kind);
-                            }
-                        });
-                    });
-                });
-
-                if open {
-                    divider(ui);
-                    Frame::none()
-                        .inner_margin(Margin::symmetric(18.0, 16.0))
-                        .show(ui, |ui| {
-                            ui.set_width((w - 36.0).max(100.0));
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 8.0;
-                                add_contents(ui);
-                            });
-                        });
-                }
-            });
-        });
 }
 
 pub fn field_label(ui: &mut Ui, text: &str) {
@@ -842,4 +737,376 @@ pub fn humanize_addon_key(key: &str) -> String {
         "clearAlbums" => "Clear album folder".into(),
         other => other.to_string(),
     }
+}
+
+/// Smooth 60fps animated sliding pill toggle switch (Cinema Gold when ON, Obsidian when OFF).
+pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
+    let desired = Vec2::new(40.0, 22.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let how_on = ui.ctx().animate_bool(resp.id, *on);
+    let radius = rect.height() * 0.5;
+    let lerp_u8 = |a: u8, b: u8, t: f32| -> u8 { (a as f32 + (b as f32 - a as f32) * t).round() as u8 };
+    let track_bg = Color32::from_rgb(
+        lerp_u8(34, 224, how_on),
+        lerp_u8(36, 168, how_on),
+        lerp_u8(45, 28, how_on),
+    );
+    let track_stroke = if *on {
+        GOLD
+    } else if resp.hovered() {
+        BORDER_STRONG
+    } else {
+        Color32::from_rgb(60, 64, 78)
+    };
+    ui.painter()
+        .rect_filled(rect, Rounding::same(radius), track_bg);
+    ui.painter()
+        .rect_stroke(rect, Rounding::same(radius), Stroke::new(1.0_f32, track_stroke));
+
+    let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+    let knob_center = pos2(knob_x, rect.center().y);
+    let knob_col = if *on {
+        Color32::from_rgb(24, 19, 6)
+    } else {
+        Color32::from_rgb(218, 215, 208)
+    };
+    ui.painter().circle_filled(knob_center, radius - 3.2, knob_col);
+    resp
+}
+
+/// Clean card container with structured title, optional subtitle, and optional right status pill.
+pub fn section_card(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    status_pill: Option<(&str, &str)>,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let w = ui.available_width();
+    let inner_w = (w - 42.0).max(160.0);
+    Frame::none()
+        .fill(BG_CARD)
+        .rounding(Rounding::same(11.0))
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .inner_margin(Margin::symmetric(20.0, 18.0))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal_top(|ui| {
+                    ui.set_width(inner_w);
+                    ui.vertical(|ui| {
+                        let left_max = if status_pill.is_some() {
+                            (inner_w - 140.0).max(160.0)
+                        } else {
+                            inner_w
+                        };
+                        ui.set_max_width(left_max);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(text_semibold(title, 15.0));
+                        if let Some(sub) = subtitle {
+                            ui.label(text_dim(sub, 12.0));
+                        }
+                    });
+                    if let Some((ptxt, pkind)) = status_pill {
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            badge(ui, ptxt, pkind);
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                divider(ui);
+                ui.add_space(6.0);
+                add_contents(ui);
+            });
+        });
+}
+
+/// Modern 2-column setting row: crisp label + muted description on left, control on right.
+pub fn setting_row(
+    ui: &mut Ui,
+    title: &str,
+    hint: Option<&str>,
+    control: impl FnOnce(&mut Ui),
+) {
+    let total_w = ui.available_width();
+    ui.horizontal(|ui| {
+        ui.set_width(total_w);
+        ui.vertical(|ui| {
+            ui.set_max_width((total_w * 0.60).max(180.0));
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(text_semibold(title, 13.5));
+            if let Some(h) = hint {
+                ui.label(text_dim(h, 11.8));
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            control(ui);
+        });
+    });
+}
+
+/// Modern toggle setting row with an animated sliding pill switch on the right.
+pub fn setting_toggle_row(ui: &mut Ui, title: &str, hint: Option<&str>, value: &mut bool) -> bool {
+    let mut changed = false;
+    setting_row(ui, title, hint, |ui| {
+        if toggle_switch(ui, value).changed() {
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// Clean padded numeric input box (feels like an HTML `<input type="number">`, never a bare DragValue).
+pub fn num_edit_u64(ui: &mut Ui, id_salt: &str, value: &mut u64, min: u64, max: u64, width: f32) -> bool {
+    let id = ui.make_persistent_id(id_salt);
+    let mut draft = ui
+        .data_mut(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| value.to_string());
+    // Sync draft when not focused and external value changed
+    let has_focus = ui.memory(|m| m.has_focus(id));
+    if !has_focus && draft != value.to_string() {
+        draft = value.to_string();
+    }
+    let resp = ui.add(
+        egui::TextEdit::singleline(&mut draft)
+            .id(id)
+            .margin(Margin::symmetric(9.0, 6.0))
+            .desired_width(width)
+            .font(TextStyle::Monospace),
+    );
+    let mut changed = false;
+    if resp.changed() {
+        let digits: String = draft.chars().filter(|c| c.is_ascii_digit()).collect();
+        draft = digits;
+        if let Ok(parsed) = draft.parse::<u64>() {
+            let clamped = parsed.clamp(min, max);
+            if clamped != *value {
+                *value = clamped;
+                changed = true;
+            }
+        } else if draft.is_empty() && min == 0 && *value != 0 {
+            *value = 0;
+            changed = true;
+        }
+    }
+    if resp.lost_focus() {
+        draft = value.to_string();
+    }
+    ui.data_mut(|d| d.insert_temp(id, draft));
+    changed
+}
+
+pub fn num_edit_i32(ui: &mut Ui, id_salt: &str, value: &mut i32, min: i32, max: i32, width: f32) -> bool {
+    let mut v = (*value).max(min) as u64;
+    let changed = num_edit_u64(ui, id_salt, &mut v, min.max(0) as u64, max.max(0) as u64, width);
+    if changed {
+        *value = v as i32;
+    }
+    changed
+}
+
+pub fn num_edit_u16(ui: &mut Ui, id_salt: &str, value: &mut u16, min: u16, max: u16, width: f32) -> bool {
+    let mut v = *value as u64;
+    let changed = num_edit_u64(ui, id_salt, &mut v, min as u64, max as u64, width);
+    if changed {
+        *value = v as u16;
+    }
+    changed
+}
+
+pub fn num_edit_usize(ui: &mut Ui, id_salt: &str, value: &mut usize, min: usize, max: usize, width: f32) -> bool {
+    let mut v = *value as u64;
+    let changed = num_edit_u64(ui, id_salt, &mut v, min as u64, max as u64, width);
+    if changed {
+        *value = v as usize;
+    }
+    changed
+}
+
+pub fn num_edit_u32(ui: &mut Ui, id_salt: &str, value: &mut u32, min: u32, max: u32, width: f32) -> bool {
+    let mut v = *value as u64;
+    let changed = num_edit_u64(ui, id_salt, &mut v, min as u64, max as u64, width);
+    if changed {
+        *value = v as u32;
+    }
+    changed
+}
+
+pub fn num_edit_u8(ui: &mut Ui, id_salt: &str, value: &mut u8, min: u8, max: u8, width: f32) -> bool {
+    let mut v = *value as u64;
+    let changed = num_edit_u64(ui, id_salt, &mut v, min as u64, max as u64, width);
+    if changed {
+        *value = v as u8;
+    }
+    changed
+}
+
+/// Settings left-rail category item with optional live status dot.
+pub fn settings_nav_item(
+    ui: &mut Ui,
+    active: bool,
+    label: &str,
+    dot_color: Option<Color32>,
+) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    if active {
+        ui.painter().rect_filled(rect, Rounding::same(8.0), GOLD_SOFT);
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(8.0),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(224, 168, 28, 60)),
+        );
+        let bar = Rect::from_min_size(
+            pos2(rect.left() + 1.0, rect.top() + 8.0),
+            Vec2::new(3.0, rect.height() - 16.0),
+        );
+        ui.painter().rect_filled(bar, Rounding::same(2.0), GOLD);
+    } else if hovered {
+        ui.painter().rect_filled(rect, Rounding::same(8.0), BG_HOVER);
+    }
+    let col = if active {
+        GOLD
+    } else if hovered {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    ui.painter().text(
+        pos2(rect.left() + 13.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::new(
+            13.0,
+            if active {
+                font_semibold()
+            } else {
+                FontFamily::Proportional
+            },
+        ),
+        col,
+    );
+    if let Some(dc) = dot_color {
+        ui.painter()
+            .circle_filled(pos2(rect.right() - 12.0, rect.center().y), 3.5, dc);
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Sleek segmented sub-tab pill (used inside Live TV for IPTV / Custom / Source).
+pub fn subtab_pill(ui: &mut Ui, active: bool, label: &str, count: Option<&str>) -> egui::Response {
+    let text = match count {
+        Some(c) => format!("{}  ({})", label, c),
+        None => label.to_string(),
+    };
+    let (fill, stroke, col) = if active {
+        (
+            GOLD_SOFT,
+            Stroke::new(1.0_f32, GOLD_DIM),
+            GOLD,
+        )
+    } else {
+        (BG_CARD, Stroke::new(1.0_f32, BORDER), TEXT_SECONDARY)
+    };
+    let resp = ui.add(
+        egui::Button::new(
+            RichText::new(text)
+                .family(font_semibold())
+                .size(13.0)
+                .color(col),
+        )
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(Rounding::same(8.0)),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Interactive selectable torrent indexer card (matching Electron `.source-card`).
+pub fn indexer_card(ui: &mut Ui, enabled: &mut bool, label: &str, hint: &str) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 52.0), egui::Sense::click());
+    let mut changed = false;
+    if resp.clicked() {
+        *enabled = !*enabled;
+        changed = true;
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if *enabled {
+        Color32::from_rgb(31, 28, 20)
+    } else if resp.hovered() {
+        BG_HOVER
+    } else {
+        BG_INPUT
+    };
+    let stroke = if *enabled {
+        Stroke::new(1.0_f32, GOLD_DIM)
+    } else if resp.hovered() {
+        Stroke::new(1.0_f32, BORDER_STRONG)
+    } else {
+        Stroke::new(1.0_f32, BORDER_SUBTLE)
+    };
+    ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
+    ui.painter().rect_stroke(rect, Rounding::same(8.0), stroke);
+
+    // Check indicator circle/box on left
+    let box_rect = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0));
+    if *enabled {
+        ui.painter().rect_filled(box_rect, Rounding::same(4.5), GOLD);
+        let p = ui.painter();
+        let ck = Stroke::new(1.8_f32, GOLD_INK);
+        p.line_segment(
+            [
+                pos2(box_rect.left() + 3.5, box_rect.center().y + 0.5),
+                pos2(box_rect.center().x - 0.5, box_rect.bottom() - 4.0),
+            ],
+            ck,
+        );
+        p.line_segment(
+            [
+                pos2(box_rect.center().x - 0.5, box_rect.bottom() - 4.0),
+                pos2(box_rect.right() - 3.5, box_rect.top() + 4.2),
+            ],
+            ck,
+        );
+    } else {
+        ui.painter().rect_filled(box_rect, Rounding::same(4.5), BG_CARD);
+        ui.painter()
+            .rect_stroke(box_rect, Rounding::same(4.5), Stroke::new(1.0_f32, BORDER_STRONG));
+    }
+
+    // Label + hint
+    ui.painter().text(
+        pos2(rect.left() + 36.0, rect.top() + 17.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::new(13.0, font_semibold()),
+        if *enabled { TEXT_PRIMARY } else { TEXT_SECONDARY },
+    );
+    ui.painter().text(
+        pos2(rect.left() + 36.0, rect.top() + 35.0),
+        egui::Align2::LEFT_CENTER,
+        hint,
+        FontId::proportional(11.0),
+        TEXT_MUTED,
+    );
+    changed
 }

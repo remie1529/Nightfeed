@@ -12,28 +12,29 @@ use crate::store::{
 };
 use crate::telegram::{self, TelegramEvent, TelegramManager};
 use crate::theme::{
-    badge, badge_colors, card, collapsible_section, danger_btn, divider, draw_nav_icon,
-    field_label, filter_pill, font_bold, font_semibold, ghost_btn, humanize_addon_key,
-    input_singleline, hero_backdrop_shape, paint_rounded_image, paint_vertical_gradient,
-    primary_btn, slim_progress, small_ghost_btn, small_primary_btn, small_soft_btn, soft_btn,
-    text_bold, text_dim, text_mono, text_muted, text_semibold, NavIcon, BG_CARD, BG_HOVER,
-    BG_INPUT, BG_MAIN, BG_ROW_HOVER, BG_SIDEBAR, BG_TABLE_HEAD, BORDER, BORDER_STRONG,
-    BORDER_SUBTLE, GOLD, GOLD_DIM, GOLD_INK, GOLD_SOFT, OK_GREEN, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, WARN_RED,
+    badge, badge_colors, card, danger_btn, divider, draw_nav_icon, field_label, filter_pill,
+    font_bold, font_semibold, ghost_btn, hero_backdrop_shape, humanize_addon_key, indexer_card,
+    input_singleline, num_edit_i32, num_edit_u16, num_edit_u32, num_edit_u64, num_edit_u8,
+    num_edit_usize, paint_rounded_image, paint_vertical_gradient, primary_btn, section_card,
+    setting_row, setting_toggle_row, settings_nav_item, slim_progress, small_ghost_btn,
+    small_primary_btn, small_soft_btn, soft_btn, subtab_pill, text_bold, text_dim, text_mono,
+    text_muted, text_semibold, toggle_switch, NavIcon, BG_CARD, BG_HOVER, BG_INPUT, BG_MAIN,
+    BG_ROW_HOVER, BG_SIDEBAR, BG_TABLE_HEAD, BORDER, BORDER_STRONG, BORDER_SUBTLE, GOLD, GOLD_DIM,
+    GOLD_INK, GOLD_SOFT, OK_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_RED,
 };
 use crate::torrent_engine::{DownloadTarget, EngineEvent, StartDownloadRequest, TorrentEngine};
 use crate::tvmaze;
 use crate::types::{
-    AppData, DownloadItem, LiveTvChannel, Movie, MovieSearchResult, QualityRules, SearchResult,
-    Show, TelegramRequest, TorrentCandidate, TvSearchResult, UpdateInfo, VpnConnectionState,
-    APP_VERSION,
+    AppData, DownloadItem, LiveTvChannel, LiveTvTestResult, Movie, MovieSearchResult,
+    QualityRules, SearchResult, Show, TelegramRequest, TorrentCandidate, TvSearchResult,
+    UpdateInfo, VpnConnectionState, APP_VERSION,
 };
 use crate::updater::{self, UpdateCheckResult};
 use crate::vpn::{self, OpenVpnReleaseInfo, OpenVpnUpdateCheck, VpnManager};
 use crate::web_portal::{self, PortalEvent, WebPortalManager};
 use chrono::{Datelike, Duration, Local, Utc};
 use egui::{Align, Color32, Frame, Layout, RichText, Rounding, ScrollArea, Shadow, Stroke, Ui, Vec2};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -64,6 +65,28 @@ enum MovieFilter {
     All,
     Missing,
     Downloaded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveTvSubTab {
+    Iptv,
+    Custom,
+    Source,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    Library,
+    Quality,
+    Downloads,
+    Indexers,
+    Vpn,
+    LiveTv,
+    Telegram,
+    WebPortal,
+    Ftp,
+    Mcp,
+    UpdatesBackup,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +128,10 @@ enum BgEvent {
     UpdateDownloadProgress(u8),
     UpdateDownloaded(Result<PathBuf, String>),
     LiveTvRefreshed(Result<(Vec<LiveTvChannel>, Option<String>), String>),
+    LiveTvChannelTested {
+        channel_id: String,
+        result: LiveTvTestResult,
+    },
     TelegramTestDone(Result<(), String>),
     FtpTestDone(Result<String, String>),
     FtpUploadDone(Result<String, String>),
@@ -210,12 +237,22 @@ pub struct NightfeedApp {
     log_filter: String,
 
     // Milestone 3 UI state (Live TV, Telegram, Portal, FTP)
+    livetv_tab: LiveTvSubTab,
     livetv_refreshing: bool,
     livetv_search: String,
+    livetv_group: String,
     livetv_only_enabled: bool,
+    livetv_page: usize,
+    livetv_testing: HashSet<String>,
+    livetv_test_results: HashMap<String, LiveTvTestResult>,
+    livetv_epg_picker_for: Option<String>,
+    livetv_epg_picker_query: String,
+    livetv_copied_tag: Option<(&'static str, std::time::Instant)>,
     new_lib_ch_name: String,
     new_lib_ch_mode: String,
     new_lib_ch_show_id: Option<i64>,
+    settings_section: SettingsSection,
+    import_backup_pending: Option<(PathBuf, AppData)>,
     portal_new_password: String,
     ftp_testing: bool,
     tg_testing: bool,
@@ -365,12 +402,22 @@ impl NightfeedApp {
             log_path,
             log_text,
             log_filter: String::new(),
+            livetv_tab: LiveTvSubTab::Iptv,
             livetv_refreshing: false,
             livetv_search: String::new(),
+            livetv_group: String::new(),
             livetv_only_enabled: false,
-            new_lib_ch_name: String::new(),
+            livetv_page: 0,
+            livetv_testing: HashSet::new(),
+            livetv_test_results: HashMap::new(),
+            livetv_epg_picker_for: None,
+            livetv_epg_picker_query: String::new(),
+            livetv_copied_tag: None,
+            new_lib_ch_name: "Nightfeed Mix".into(),
             new_lib_ch_mode: "random-mix".into(),
             new_lib_ch_show_id: None,
+            settings_section: SettingsSection::Library,
+            import_backup_pending: None,
             portal_new_password: String::new(),
             ftp_testing: false,
             tg_testing: false,
@@ -752,6 +799,8 @@ impl NightfeedApp {
                         Ok((channels, xmltv_opt)) => {
                             let count = channels.len();
                             self.data.live_tv_lineup = channels;
+                            self.livetv_test_results.clear();
+                            self.livetv_page = 0;
                             if let Some(xml) = xmltv_opt {
                                 self.live_tv.set_xmltv(xml);
                             }
@@ -763,6 +812,10 @@ impl NightfeedApp {
                             self.set_toast(format!("Live TV refresh failed: {}", e), true);
                         }
                     }
+                }
+                BgEvent::LiveTvChannelTested { channel_id, result } => {
+                    self.livetv_testing.remove(&channel_id);
+                    self.livetv_test_results.insert(channel_id, result);
                 }
                 BgEvent::TelegramTestDone(res) => {
                     self.tg_testing = false;
@@ -1114,6 +1167,8 @@ impl NightfeedApp {
         if self.livetv_refreshing {
             return;
         }
+        // Flush any edited source fields first (matches Electron behavior)
+        self.persist();
         self.livetv_refreshing = true;
         let s = self.data.settings.clone();
         let existing = self.data.live_tv_lineup.clone();
@@ -1124,6 +1179,22 @@ impl NightfeedApp {
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::LiveTvRefreshed(res));
+            c.request_repaint();
+        });
+    }
+
+    fn test_live_tv_channel(&mut self, ctx: &egui::Context, channel_id: String) {
+        if self.livetv_testing.contains(&channel_id) {
+            return;
+        }
+        self.persist();
+        self.livetv_testing.insert(channel_id.clone());
+        let mgr = self.live_tv.clone();
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let result = mgr.test_channel(&channel_id).await;
+            let _ = tx.send(BgEvent::LiveTvChannelTested { channel_id, result });
             c.request_repaint();
         });
     }
@@ -1617,11 +1688,19 @@ impl NightfeedApp {
             }
         }
         painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, BORDER));
+        let placeholder = if size.x <= 36.0 {
+            if url.is_some() { "…" } else { "TV" }
+        } else if url.is_some() {
+            "…"
+        } else {
+            "No art"
+        };
+        let font_sz = if size.x <= 36.0 { 9.5 } else { 12.0 };
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            if url.is_some() { "…" } else { "No art" },
-            egui::FontId::proportional(12.0),
+            placeholder,
+            egui::FontId::new(font_sz, font_semibold()),
             TEXT_MUTED,
         );
     }
@@ -4394,14 +4473,66 @@ impl NightfeedApp {
     }
 
     fn render_live_tv(&mut self, ui: &mut Ui) {
+        const PAGE_SIZE: usize = 100;
+        const LIBRARY_MODES: [(&str, &str); 7] = [
+            ("random-mix", "Random movies and episodes"),
+            ("random-movies", "Random movies"),
+            ("random-episodes", "Random episodes"),
+            ("latest-mix", "Latest movies and episodes"),
+            ("latest-movies", "Latest movies"),
+            ("latest-episodes", "Latest episodes"),
+            ("show", "One show, in order"),
+        ];
+
         let st = self.live_tv.status();
+        let mut persist_needed = false;
+        let mut do_refresh = false;
+        let mut pick_icon_for: Option<String> = None;
+        let mut test_channel_id: Option<String> = None;
+        let mut delete_id: Option<String> = None;
+
+        // Expire transient "Copied" tag after 1.5s
+        if let Some((_, at)) = self.livetv_copied_tag {
+            if at.elapsed().as_secs_f32() > 1.5 {
+                self.livetv_copied_tag = None;
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+        let copied_tag = self.livetv_copied_tag.map(|(k, _)| k);
+
+        // Top Page Header
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(text_bold("Live TV", 26.0));
-                ui.label(text_dim(
-                    "HDHomeRun tuner, XMLTV guide & custom library channels",
-                    13.0,
-                ));
+                let sub = if st.listening {
+                    let active_info = if st.active.is_empty() {
+                        String::new()
+                    } else {
+                        let list: Vec<String> = st
+                            .active
+                            .iter()
+                            .map(|(n, name)| format!("#{} {}", n, name))
+                            .collect();
+                        format!(" · watching: {}", list.join(", "))
+                    };
+                    format!(
+                        "Tuner on {} · {}/{} tuners · {} EPG IDs · ffmpeg {}{}",
+                        st.tuner_url,
+                        st.tuners_in_use,
+                        st.tuners,
+                        st.epg_channel_count,
+                        st.hw_encoder
+                            .as_deref()
+                            .unwrap_or(if st.ffmpeg_found { "ready" } else { "not found" }),
+                        active_info
+                    )
+                } else if st.enabled {
+                    "Tuner enabled — check server bind or error below".into()
+                } else {
+                    "Tuner off — enable Live TV in Settings → Live TV (Plex)".into()
+                };
+                ui.label(text_dim(sub, 12.5));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
@@ -4411,7 +4542,7 @@ impl NightfeedApp {
                             RichText::new(if self.livetv_refreshing {
                                 "Refreshing…"
                             } else {
-                                "Refresh lineup & EPG"
+                                "Refresh playlist & EPG"
                             })
                             .family(font_semibold())
                             .size(13.0)
@@ -4423,283 +4554,1677 @@ impl NightfeedApp {
                     )
                     .clicked()
                 {
-                    let ctx = ui.ctx().clone();
-                    self.refresh_live_tv(&ctx);
+                    do_refresh = true;
                 }
-                if soft_btn(ui, "Source & Server Settings").clicked() {
+                if soft_btn(ui, "Server Settings").clicked() {
+                    self.settings_section = SettingsSection::LiveTv;
                     self.tab = Tab::Settings;
                 }
             });
         });
-        ui.add_space(12.0);
-
-        card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if st.listening {
-                    badge(ui, "HDHomeRun ONLINE", "online");
-                } else if st.enabled {
-                    badge(ui, "Bind error", "error");
-                } else {
-                    badge(ui, "Disabled", "ignored");
-                }
-                ui.label(text_dim(
-                    format!(
-                        "{}/{} tuners · {}/{} channels enabled · {} EPG IDs · Encoder: {}",
-                        st.tuners_in_use,
-                        st.tuners,
-                        st.enabled_count,
-                        st.channel_count,
-                        st.epg_channel_count,
-                        st.hw_encoder
-                            .as_deref()
-                            .unwrap_or(if st.ffmpeg_found { "probing…" } else { "no ffmpeg" })
-                    ),
-                    12.5,
-                ));
-            });
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(text_muted("Tuner:", 12.0));
-                ui.label(text_mono(&st.tuner_url, 12.0, TEXT_PRIMARY));
-                if soft_btn(ui, "Open").clicked() {
-                    let _ = open::that(&st.tuner_url);
-                }
-                ui.add_space(12.0);
-                ui.label(text_muted("XMLTV:", 12.0));
-                ui.label(text_mono(&st.xmltv_url, 12.0, TEXT_PRIMARY));
-                if soft_btn(ui, "Open XMLTV").clicked() {
-                    let _ = open::that(&st.xmltv_url);
-                }
-            });
-            if let Some(ref err) = st.last_error {
-                ui.add_space(4.0);
-                ui.label(RichText::new(err).size(12.0).color(WARN_RED));
-            }
-        });
-
         ui.add_space(10.0);
 
-        let mut add_lib_ch = false;
-        card(ui, |ui| {
-            ui.label(
-                RichText::new("ADD CUSTOM LIBRARY CHANNEL")
-                    .family(font_bold())
-                    .size(11.5)
-                    .color(GOLD),
-            );
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.add(input_singleline(
-                    &mut self.new_lib_ch_name,
-                    "Channel name (e.g. Action Movies 24/7)",
-                    260.0,
-                ));
-                egui::ComboBox::from_id_salt("lib_ch_mode")
-                    .selected_text(&self.new_lib_ch_mode)
-                    .show_ui(ui, |ui| {
-                        for (val, lbl) in [
-                            ("random-mix", "Random mix"),
-                            ("random-movies", "Random movies"),
-                            ("random-episodes", "Random episodes"),
-                            ("latest-mix", "Latest mix"),
-                            ("latest-movies", "Latest movies"),
-                            ("latest-episodes", "Latest episodes"),
-                            ("show", "One show, in order"),
-                        ] {
-                            ui.selectable_value(&mut self.new_lib_ch_mode, val.into(), lbl);
-                        }
-                    });
-                if self.new_lib_ch_mode == "show" {
-                    let sel_name = self
-                        .new_lib_ch_show_id
-                        .and_then(|id| self.data.shows.iter().find(|s| s.tmdb_id == id))
-                        .map(|s| s.name.clone())
-                        .unwrap_or_else(|| "Pick show…".into());
-                    egui::ComboBox::from_id_salt("lib_ch_show")
-                        .selected_text(sel_name)
-                        .show_ui(ui, |ui| {
-                            for s in &self.data.shows {
-                                ui.selectable_value(
-                                    &mut self.new_lib_ch_show_id,
-                                    Some(s.tmdb_id),
-                                    &s.name,
-                                );
+        // Dismissible stream/refresh error banner
+        if let Some(ref err) = st.last_error {
+            let w = ui.available_width();
+            Frame::none()
+                .fill(Color32::from_rgb(44, 19, 21))
+                .rounding(Rounding::same(8.0))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(118, 46, 50)))
+                .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                .show(ui, |ui| {
+                    ui.set_width((w - 28.0).max(100.0));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(err).size(12.5).color(WARN_RED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if small_soft_btn(ui, "Dismiss").clicked() {
+                                self.live_tv.clear_error();
                             }
                         });
-                }
-                if primary_btn(ui, "+ Add channel").clicked() {
-                    add_lib_ch = true;
-                }
-            });
-        });
-
-        if add_lib_ch {
-            let name = self.new_lib_ch_name.trim().to_string();
-            if name.is_empty() {
-                self.set_toast("Enter a channel name first", true);
-            } else {
-                let next_num = self
-                    .data
-                    .live_tv_lineup
-                    .iter()
-                    .map(|c| c.number)
-                    .max()
-                    .unwrap_or(100)
-                    + 1;
-                let id = format!("lib-{}", Utc::now().timestamp_millis());
-                let ch = LiveTvChannel {
-                    id: id.clone(),
-                    name: name.clone(),
-                    number: next_num,
-                    group: "Library".into(),
-                    logo: String::new(),
-                    tvg_id: id.clone(),
-                    url: format!("nightfeed://library/{}", id),
-                    enabled: true,
-                    kind: Some("library".into()),
-                    library_mode: Some(self.new_lib_ch_mode.clone()),
-                    show_tmdb_id: if self.new_lib_ch_mode == "show" {
-                        self.new_lib_ch_show_id
-                    } else {
-                        None
-                    },
-                    ..Default::default()
-                };
-                self.data.live_tv_lineup.insert(0, ch);
-                self.new_lib_ch_name.clear();
-                self.persist();
-                self.set_toast(format!("Added library channel: {}", name), false);
-            }
+                    });
+                });
+            ui.add_space(8.0);
         }
 
-        ui.add_space(12.0);
-
-        ui.horizontal(|ui| {
-            ui.add(input_singleline(
-                &mut self.livetv_search,
-                "Filter channels by name or group…",
-                280.0,
-            ));
-            ui.add_space(6.0);
-            ui.checkbox(&mut self.livetv_only_enabled, "Enabled only");
-        });
-        ui.add_space(10.0);
-
-        let q = self.livetv_search.trim().to_ascii_lowercase();
-        let mut changed = false;
-        let mut delete_id: Option<String> = None;
-
-        ScrollArea::vertical().show(ui, |ui| {
-            let table_w = ui.available_width();
+        // Plex >400 enabled channels warning
+        if st.enabled_count > 400 {
+            let w = ui.available_width();
             Frame::none()
-                .fill(BG_CARD)
-                .rounding(Rounding::same(10.0))
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(0.0)
+                .fill(GOLD_SOFT)
+                .rounding(Rounding::same(8.0))
+                .stroke(Stroke::new(1.0_f32, GOLD_DIM))
+                .inner_margin(egui::Margin::symmetric(14.0, 9.0))
                 .show(ui, |ui| {
-                    ui.set_width(table_w);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        Frame::none()
-                            .fill(BG_TABLE_HEAD)
-                            .rounding(Rounding {
-                                nw: 10.0,
-                                ne: 10.0,
-                                sw: 0.0,
-                                se: 0.0,
-                            })
-                            .inner_margin(egui::Margin::symmetric(16.0, 10.0))
-                            .show(ui, |ui| {
-                                ui.set_width((table_w - 32.0).max(100.0));
-                                ui.horizontal(|ui| {
-                                    field_label(ui, "On");
-                                    ui.add_space(18.0);
-                                    field_label(ui, "#");
-                                    ui.add_space(40.0);
-                                    field_label(ui, "Channel");
-                                });
-                            });
+                    ui.set_width((w - 28.0).max(100.0));
+                    ui.label(
+                        RichText::new(format!(
+                            "Plex may struggle with more than ~400 enabled channels ({} currently enabled).",
+                            st.enabled_count
+                        ))
+                        .size(12.5)
+                        .color(GOLD),
+                    );
+                });
+            ui.add_space(8.0);
+        }
 
-                        let mut shown = 0usize;
-                        for ch in &mut self.data.live_tv_lineup {
-                            if self.livetv_only_enabled && !ch.enabled {
-                                continue;
-                            }
-                            if !q.is_empty()
-                                && !ch.name.to_ascii_lowercase().contains(&q)
-                                && !ch.group.to_ascii_lowercase().contains(&q)
-                            {
-                                continue;
-                            }
-                            shown += 1;
-                            if shown > 300 {
-                                Frame::none()
-                                    .inner_margin(egui::Margin::symmetric(16.0, 10.0))
-                                    .show(ui, |ui| {
-                                        ui.label(text_dim(
-                                            "Showing first 300 matches — narrow the filter to see more.",
-                                            12.5,
-                                        ));
-                                    });
-                                break;
-                            }
-                            divider(ui);
-                            Frame::none()
-                                .inner_margin(egui::Margin::symmetric(16.0, 10.0))
-                                .show(ui, |ui| {
-                                    ui.set_width((table_w - 32.0).max(100.0));
-                                    ui.horizontal(|ui| {
-                                        if ui.checkbox(&mut ch.enabled, "").changed() {
-                                            changed = true;
-                                        }
-                                        if ui
-                                            .add(egui::DragValue::new(&mut ch.number).range(1..=9999))
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                        ui.add_space(8.0);
-                                        ui.label(text_semibold(&ch.name, 13.5));
-                                        let is_lib = live_tv::is_library_channel(ch);
-                                        if is_lib {
-                                            badge(
-                                                ui,
-                                                &format!(
-                                                    "Library · {}",
-                                                    ch.library_mode.as_deref().unwrap_or("random-mix")
-                                                ),
-                                                "library",
-                                            );
-                                        } else if !ch.group.is_empty() {
-                                            badge(ui, &ch.group, "ignored");
-                                        }
-                                        if is_lib {
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if danger_btn(ui, "Remove").clicked() {
-                                                    delete_id = Some(ch.id.clone());
-                                                }
-                                            });
-                                        }
-                                    });
-                                });
+        // Compact Plex HDHomeRun Connection Card
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(text_semibold("Plex Live TV & DVR Connection", 14.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if st.listening {
+                        badge(ui, "HDHomeRun ONLINE", "online");
+                    } else if st.enabled {
+                        badge(ui, "Bind error", "error");
+                    } else {
+                        badge(ui, "Disabled", "ignored");
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(text_dim(
+                "Plex Pass → Settings → Live TV & DVR → Set Up Plex DVR → \"Don't see your HDHomeRun?\" → paste the Tuner URL, then add the XMLTV Guide URL.",
+                11.8,
+            ));
+            ui.add_space(8.0);
+            ui.columns(2, |cols| {
+                cols[0].vertical(|ui| {
+                    field_label(ui, "Tuner URL");
+                    ui.horizontal(|ui| {
+                        Frame::none()
+                            .fill(BG_INPUT)
+                            .rounding(Rounding::same(6.0))
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.label(text_mono(&st.tuner_url, 12.0, TEXT_PRIMARY));
+                            });
+                        if small_soft_btn(
+                            ui,
+                            if copied_tag == Some("tuner") { "Copied" } else { "Copy" },
+                        )
+                        .clicked()
+                        {
+                            ui.output_mut(|o| o.copied_text = st.tuner_url.clone());
+                            self.livetv_copied_tag = Some(("tuner", std::time::Instant::now()));
                         }
-                        if shown == 0 {
-                            Frame::none()
-                                .inner_margin(egui::Margin::symmetric(16.0, 16.0))
-                                .show(ui, |ui| {
-                                    ui.label(text_dim("No matching channels.", 13.0));
-                                });
+                        if small_ghost_btn(ui, "Open").clicked() {
+                            let _ = open::that(&st.tuner_url);
                         }
                     });
                 });
+                cols[1].vertical(|ui| {
+                    field_label(ui, "XMLTV Guide URL");
+                    ui.horizontal(|ui| {
+                        Frame::none()
+                            .fill(BG_INPUT)
+                            .rounding(Rounding::same(6.0))
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.label(text_mono(&st.xmltv_url, 12.0, TEXT_PRIMARY));
+                            });
+                        if small_soft_btn(
+                            ui,
+                            if copied_tag == Some("xmltv") { "Copied" } else { "Copy" },
+                        )
+                        .clicked()
+                        {
+                            ui.output_mut(|o| o.copied_text = st.xmltv_url.clone());
+                            self.livetv_copied_tag = Some(("xmltv", std::time::Instant::now()));
+                        }
+                        if small_ghost_btn(ui, "Open").clicked() {
+                            let _ = open::that(&st.xmltv_url);
+                        }
+                    });
+                });
+            });
         });
 
+        ui.add_space(12.0);
+
+        // Compute channel stats for sub-tab badges
+        let custom_count = self
+            .data
+            .live_tv_lineup
+            .iter()
+            .filter(|c| live_tv::is_library_channel(c))
+            .count();
+        let iptv_total = self.data.live_tv_lineup.len().saturating_sub(custom_count);
+        let iptv_enabled = self
+            .data
+            .live_tv_lineup
+            .iter()
+            .filter(|c| !live_tv::is_library_channel(c) && c.enabled)
+            .count();
+        let src_badge = match self.data.settings.live_tv_source_type.as_str() {
+            "m3u" => "M3U",
+            "xtream" => "Xtream",
+            "direct" => "Direct",
+            _ => "None",
+        };
+
+        // Clean Segmented Sub-Tab Navigation
+        ui.horizontal(|ui| {
+            let iptv_cnt = format!("{}/{}", iptv_enabled, iptv_total);
+            if subtab_pill(
+                ui,
+                self.livetv_tab == LiveTvSubTab::Iptv,
+                "IPTV Channels",
+                Some(&iptv_cnt),
+            )
+            .clicked()
+            {
+                self.livetv_tab = LiveTvSubTab::Iptv;
+            }
+            let cust_cnt = custom_count.to_string();
+            if subtab_pill(
+                ui,
+                self.livetv_tab == LiveTvSubTab::Custom,
+                "Custom Library Channels",
+                Some(&cust_cnt),
+            )
+            .clicked()
+            {
+                self.livetv_tab = LiveTvSubTab::Custom;
+            }
+            if subtab_pill(
+                ui,
+                self.livetv_tab == LiveTvSubTab::Source,
+                "Source & EPG",
+                Some(src_badge),
+            )
+            .clicked()
+            {
+                self.livetv_tab = LiveTvSubTab::Source;
+            }
+        });
+        ui.add_space(12.0);
+
+        match self.livetv_tab {
+            // ===============================================================
+            // SUB-TAB 1: IPTV CHANNELS (Group filter, Bulk actions, Pagination,
+            // Inline Rename, Icon picker, EPG ID + Searchable Picker, Fake EPG, Test)
+            // ===============================================================
+            LiveTvSubTab::Iptv => {
+                // Collect sorted unique IPTV groups
+                let mut group_set: Vec<String> = self
+                    .data
+                    .live_tv_lineup
+                    .iter()
+                    .filter(|c| !live_tv::is_library_channel(c) && !c.group.trim().is_empty())
+                    .map(|c| c.group.clone())
+                    .collect();
+                group_set.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+                group_set.dedup();
+                if !self.livetv_group.is_empty() && !group_set.contains(&self.livetv_group) {
+                    self.livetv_group.clear();
+                }
+
+                // Filter bar
+                ui.horizontal_wrapped(|ui| {
+                    let prev_q = self.livetv_search.clone();
+                    ui.add(input_singleline(
+                        &mut self.livetv_search,
+                        "Search channels, group, or EPG ID…",
+                        250.0,
+                    ));
+                    if self.livetv_search != prev_q {
+                        self.livetv_page = 0;
+                    }
+
+                    let prev_g = self.livetv_group.clone();
+                    egui::ComboBox::from_id_salt("ltv_group_filter")
+                        .width(190.0)
+                        .selected_text(if self.livetv_group.is_empty() {
+                            "All groups"
+                        } else {
+                            &self.livetv_group
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.livetv_group, String::new(), "All groups");
+                            for g in &group_set {
+                                ui.selectable_value(&mut self.livetv_group, g.clone(), g);
+                            }
+                        });
+                    if self.livetv_group != prev_g {
+                        self.livetv_page = 0;
+                    }
+
+                    ui.add_space(6.0);
+                    if toggle_switch(ui, &mut self.livetv_only_enabled).changed() {
+                        self.livetv_page = 0;
+                    }
+                    ui.label(text_dim("Enabled only", 12.5));
+                });
+
+                ui.add_space(8.0);
+
+                // Compute matching IPTV indices
+                let q = self.livetv_search.trim().to_ascii_lowercase();
+                let visible_indices: Vec<usize> = self
+                    .data
+                    .live_tv_lineup
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| {
+                        if live_tv::is_library_channel(c) {
+                            return false;
+                        }
+                        if self.livetv_only_enabled && !c.enabled {
+                            return false;
+                        }
+                        if !self.livetv_group.is_empty() && c.group != self.livetv_group {
+                            return false;
+                        }
+                        if !q.is_empty() {
+                            let hay = format!("{} {} {}", c.name, c.group, c.tvg_id)
+                                .to_ascii_lowercase();
+                            if !hay.contains(&q) {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+
+                let total_vis = visible_indices.len();
+                let page_count = ((total_vis + PAGE_SIZE - 1) / PAGE_SIZE).max(1);
+                if self.livetv_page >= page_count {
+                    self.livetv_page = page_count - 1;
+                }
+                let start = self.livetv_page * PAGE_SIZE;
+                let end = (start + PAGE_SIZE).min(total_vis);
+                let page_indices: Vec<usize> = visible_indices[start..end].to_vec();
+
+                // Bulk actions + Pagination bar
+                ui.horizontal_wrapped(|ui| {
+                    if small_soft_btn(ui, "Enable visible").clicked() && !visible_indices.is_empty()
+                    {
+                        for &i in &visible_indices {
+                            self.data.live_tv_lineup[i].enabled = true;
+                        }
+                        persist_needed = true;
+                    }
+                    if small_soft_btn(ui, "Disable visible").clicked()
+                        && !visible_indices.is_empty()
+                    {
+                        for &i in &visible_indices {
+                            self.data.live_tv_lineup[i].enabled = false;
+                        }
+                        persist_needed = true;
+                    }
+                    if small_soft_btn(ui, "Fake EPG on visible").clicked()
+                        && !visible_indices.is_empty()
+                    {
+                        for &i in &visible_indices {
+                            self.data.live_tv_lineup[i].fake_epg = Some(true);
+                        }
+                        persist_needed = true;
+                    }
+                    if small_soft_btn(ui, "Clear fake on visible").clicked()
+                        && !visible_indices.is_empty()
+                    {
+                        for &i in &visible_indices {
+                            self.data.live_tv_lineup[i].fake_epg = Some(false);
+                        }
+                        persist_needed = true;
+                    }
+
+                    if total_vis > PAGE_SIZE {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    self.livetv_page + 1 < page_count,
+                                    egui::Button::new("Next →").rounding(Rounding::same(6.0)),
+                                )
+                                .clicked()
+                            {
+                                self.livetv_page += 1;
+                            }
+                            ui.label(text_mono(
+                                format!("Page {}/{}", self.livetv_page + 1, page_count),
+                                11.5,
+                                TEXT_SECONDARY,
+                            ));
+                            if ui
+                                .add_enabled(
+                                    self.livetv_page > 0,
+                                    egui::Button::new("← Prev").rounding(Rounding::same(6.0)),
+                                )
+                                .clicked()
+                            {
+                                self.livetv_page -= 1;
+                            }
+                            ui.label(text_muted(
+                                format!("Showing {}–{} of {}", start + 1, end, total_vis),
+                                11.5,
+                            ));
+                        });
+                    }
+                });
+
+                ui.add_space(8.0);
+
+                if iptv_total == 0 {
+                    card(ui, |ui| {
+                        ui.add_space(20.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(text_semibold("No IPTV channels yet", 15.5));
+                            ui.add_space(4.0);
+                            ui.label(text_dim(
+                                "Configure an M3U playlist, Xtream Codes account, or Direct URL in the Source & EPG tab, then click Refresh playlist & EPG.",
+                                12.5,
+                            ));
+                            ui.add_space(10.0);
+                            if primary_btn(ui, "Configure Source & EPG").clicked() {
+                                self.livetv_tab = LiveTvSubTab::Source;
+                            }
+                        });
+                        ui.add_space(20.0);
+                    });
+                } else if page_indices.is_empty() {
+                    card(ui, |ui| {
+                        ui.label(text_dim(
+                            "No matching channels — try clearing your search, group, or Enabled only filter.",
+                            13.0,
+                        ));
+                    });
+                } else {
+                    let table_w = ui.available_width();
+                    let pad_x = 14.0_f32;
+                    let col_gap = 10.0_f32;
+                    let w_on = 32.0_f32;
+                    let w_num = 62.0_f32;
+                    let w_icon = 66.0_f32;
+                    let w_group = 118.0_f32;
+                    let w_epg = 186.0_f32;
+                    let w_fake = 44.0_f32;
+                    let w_test = 62.0_f32;
+                    let w_name = (table_w
+                        - pad_x * 2.0
+                        - w_on
+                        - w_num
+                        - w_icon
+                        - w_group
+                        - w_epg
+                        - w_fake
+                        - w_test
+                        - col_gap * 7.0)
+                        .max(150.0);
+
+                    let x_on = pad_x;
+                    let x_num = x_on + w_on + col_gap;
+                    let x_icon = x_num + w_num + col_gap;
+                    let x_name = x_icon + w_icon + col_gap;
+                    let x_group = x_name + w_name + col_gap;
+                    let x_epg = x_group + w_group + col_gap;
+                    let x_fake = x_epg + w_epg + col_gap;
+                    let x_test = x_fake + w_fake + col_gap;
+
+                    let col_r = |base: egui::Rect, dx: f32, w: f32| {
+                        egui::Rect::from_min_size(
+                            egui::pos2(base.left() + dx, base.top()),
+                            Vec2::new(w, base.height()),
+                        )
+                    };
+
+                    ScrollArea::vertical().show(ui, |ui| {
+                        Frame::none()
+                            .fill(BG_CARD)
+                            .rounding(Rounding::same(10.0))
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .inner_margin(0.0)
+                            .show(ui, |ui| {
+                                ui.set_width(table_w);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                                    // Header row
+                                    let (hdr_r, _) = ui.allocate_exact_size(
+                                        Vec2::new(table_w, 34.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        hdr_r,
+                                        Rounding {
+                                            nw: 10.0,
+                                            ne: 10.0,
+                                            sw: 0.0,
+                                            se: 0.0,
+                                        },
+                                        BG_TABLE_HEAD,
+                                    );
+                                    for (dx, w, lbl, right_align) in [
+                                        (x_on, w_on, "ON", false),
+                                        (x_num, w_num, "#", false),
+                                        (x_icon, w_icon, "ICON", false),
+                                        (x_name, w_name, "CHANNEL NAME", false),
+                                        (x_group, w_group, "GROUP", false),
+                                        (x_epg, w_epg, "EPG ID", false),
+                                        (x_fake, w_fake, "FAKE", false),
+                                        (x_test, w_test, "TEST", true),
+                                    ] {
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new().max_rect(col_r(hdr_r, dx, w)),
+                                            |ui| {
+                                                if right_align {
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            field_label(ui, lbl);
+                                                        },
+                                                    );
+                                                } else {
+                                                    ui.horizontal_centered(|ui| {
+                                                        field_label(ui, lbl);
+                                                    });
+                                                }
+                                            },
+                                        );
+                                    }
+
+                                    for (row_pos, &ch_idx) in page_indices.iter().enumerate() {
+                                        divider(ui);
+                                        let ch_id = self.data.live_tv_lineup[ch_idx].id.clone();
+                                        let is_testing = self.livetv_testing.contains(&ch_id);
+                                        let test_res = self.livetv_test_results.get(&ch_id).cloned();
+                                        let has_sub = is_testing || test_res.is_some();
+                                        let row_h = if has_sub { 58.0 } else { 44.0 };
+                                        let is_last = row_pos + 1 == page_indices.len();
+                                        let row_round = if is_last {
+                                            Rounding {
+                                                nw: 0.0,
+                                                ne: 0.0,
+                                                sw: 10.0,
+                                                se: 10.0,
+                                            }
+                                        } else {
+                                            Rounding::ZERO
+                                        };
+
+                                        let (row_r, row_resp) = ui.allocate_exact_size(
+                                            Vec2::new(table_w, row_h),
+                                            egui::Sense::hover(),
+                                        );
+                                        if row_resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                row_r,
+                                                row_round,
+                                                BG_ROW_HOVER,
+                                            );
+                                        } else if row_pos % 2 == 1 {
+                                            ui.painter().rect_filled(
+                                                row_r,
+                                                row_round,
+                                                Color32::from_rgb(26, 27, 33),
+                                            );
+                                        }
+
+                                        // Resolve icon URL / local icon path before mutable borrow of channel
+                                        let icon_src = live_tv::find_icon_file(&ch_id)
+                                            .map(|p| p.to_string_lossy().to_string())
+                                            .or_else(|| {
+                                                let l = &self.data.live_tv_lineup[ch_idx].logo;
+                                                if l.starts_with("http://")
+                                                    || l.starts_with("https://")
+                                                {
+                                                    Some(l.clone())
+                                                } else {
+                                                    None
+                                                }
+                                            });
+
+                                        // 1. ON checkbox
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new().max_rect(col_r(row_r, x_on, w_on)),
+                                            |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    if ui
+                                                        .checkbox(
+                                                            &mut self.data.live_tv_lineup[ch_idx]
+                                                                .enabled,
+                                                            "",
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        persist_needed = true;
+                                                    }
+                                                });
+                                            },
+                                        );
+
+                                        // 2. Channel Number (#)
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(col_r(row_r, x_num, w_num)),
+                                            |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    if num_edit_i32(
+                                                        ui,
+                                                        &format!("ltv_num_{}", ch_id),
+                                                        &mut self.data.live_tv_lineup[ch_idx]
+                                                            .number,
+                                                        1,
+                                                        99999,
+                                                        54.0,
+                                                    ) {
+                                                        persist_needed = true;
+                                                    }
+                                                });
+                                            },
+                                        );
+
+                                        // 3. Icon thumbnail + local file picker
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(col_r(row_r, x_icon, w_icon)),
+                                            |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    self.draw_poster(
+                                                        ui,
+                                                        icon_src.as_deref(),
+                                                        Vec2::new(28.0, 28.0),
+                                                        false,
+                                                    );
+                                                    if small_soft_btn(ui, "…")
+                                                        .on_hover_text("Choose local icon image")
+                                                        .clicked()
+                                                    {
+                                                        pick_icon_for = Some(ch_id.clone());
+                                                    }
+                                                });
+                                            },
+                                        );
+
+                                        // 4. Editable Name (+ inline test result line)
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(col_r(row_r, x_name, w_name)),
+                                            |ui| {
+                                                if has_sub {
+                                                    ui.vertical(|ui| {
+                                                        ui.add_space(5.0);
+                                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                                        let resp = ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.data.live_tv_lineup
+                                                                    [ch_idx]
+                                                                    .name,
+                                                            )
+                                                            .margin(egui::Margin::symmetric(
+                                                                8.0, 4.0,
+                                                            ))
+                                                            .desired_width(w_name - 4.0),
+                                                        );
+                                                        if resp.lost_focus() {
+                                                            persist_needed = true;
+                                                        }
+                                                        if is_testing {
+                                                            ui.label(text_dim(
+                                                                "Testing stream…",
+                                                                10.5,
+                                                            ));
+                                                        } else if let Some(ref tr) = test_res {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&tr.detail)
+                                                                        .size(10.5)
+                                                                        .color(if tr.ok {
+                                                                            OK_GREEN
+                                                                        } else {
+                                                                            WARN_RED
+                                                                        }),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        }
+                                                    });
+                                                } else {
+                                                    ui.horizontal_centered(|ui| {
+                                                        let resp = ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.data.live_tv_lineup
+                                                                    [ch_idx]
+                                                                    .name,
+                                                            )
+                                                            .margin(egui::Margin::symmetric(
+                                                                8.0, 4.5,
+                                                            ))
+                                                            .desired_width(w_name - 4.0),
+                                                        );
+                                                        if resp.lost_focus() {
+                                                            persist_needed = true;
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                        );
+
+                                        // 5. Group
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(col_r(row_r, x_group, w_group)),
+                                            |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    let grp =
+                                                        self.data.live_tv_lineup[ch_idx].group.as_str();
+                                                    ui.add(
+                                                        egui::Label::new(text_dim(
+                                                            if grp.is_empty() { "—" } else { grp },
+                                                            11.5,
+                                                        ))
+                                                        .truncate(),
+                                                    );
+                                                });
+                                            },
+                                        );
+
+                                        // 6. EPG ID input + searchable EPG Picker button
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(col_r(row_r, x_epg, w_epg)),
+                                            |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    let epg_resp = ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.data.live_tv_lineup[ch_idx]
+                                                                .tvg_id,
+                                                        )
+                                                        .hint_text("guide id")
+                                                        .font(egui::TextStyle::Monospace)
+                                                        .margin(egui::Margin::symmetric(7.0, 4.5))
+                                                        .desired_width((w_epg - 58.0).max(80.0)),
+                                                    );
+                                                    if epg_resp.changed() {
+                                                        self.data.live_tv_lineup[ch_idx]
+                                                            .epg_custom = Some(true);
+                                                    }
+                                                    if epg_resp.lost_focus() {
+                                                        persist_needed = true;
+                                                    }
+                                                    if small_soft_btn(ui, "Pick")
+                                                        .on_hover_text("Pick from loaded XMLTV EPG IDs")
+                                                        .clicked()
+                                                    {
+                                                        self.livetv_epg_picker_for =
+                                                            Some(ch_id.clone());
+                                                        self.livetv_epg_picker_query.clear();
+                                                    }
+                                                });
+                                            },
+                                        );
+
+                                        // 7. Per-channel Fake EPG checkbox
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(col_r(row_r, x_fake, w_fake)),
+                                            |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    let mut fake = self.data.live_tv_lineup[ch_idx]
+                                                        .fake_epg
+                                                        .unwrap_or(false);
+                                                    if ui
+                                                        .checkbox(&mut fake, "")
+                                                        .on_hover_text(
+                                                            "Always use a repeating fake Live guide",
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        self.data.live_tv_lineup[ch_idx].fake_epg =
+                                                            Some(fake);
+                                                        persist_needed = true;
+                                                    }
+                                                });
+                                            },
+                                        );
+
+                                        // 8. Async Stream Test button
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(col_r(row_r, x_test, w_test)),
+                                            |ui| {
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if is_testing {
+                                                            ui.label(text_dim("…", 12.0));
+                                                        } else if small_soft_btn(ui, "Test")
+                                                            .clicked()
+                                                        {
+                                                            test_channel_id = Some(ch_id.clone());
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
+                            });
+                        ui.add_space(16.0);
+                    });
+                }
+            }
+
+            // ===============================================================
+            // SUB-TAB 2: CUSTOM LIBRARY CHANNELS (Create + Aligned Table with
+            // Live Now Playing, Inline Rename, Icon Picker, Test, Remove)
+            // ===============================================================
+            LiveTvSubTab::Custom => {
+                let mut add_lib_ch = false;
+                let enc_label = st.hw_encoder.as_deref().unwrap_or("auto");
+                section_card(
+                    ui,
+                    "Create Custom Library Channel",
+                    Some(&format!(
+                        "Plays files already in your TV and Movie libraries on a continuous schedule. H.264 copies directly; HEVC/other codecs use your verified GPU encoder ({}).",
+                        enc_label
+                    )),
+                    None,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(input_singleline(
+                                &mut self.new_lib_ch_name,
+                                "Channel name (e.g. Nightfeed Mix)",
+                                230.0,
+                            ));
+                            let cur_lbl = LIBRARY_MODES
+                                .iter()
+                                .find(|(id, _)| *id == self.new_lib_ch_mode)
+                                .map(|(_, l)| *l)
+                                .unwrap_or("Random movies and episodes");
+                            egui::ComboBox::from_id_salt("lib_ch_mode")
+                                .width(220.0)
+                                .selected_text(cur_lbl)
+                                .show_ui(ui, |ui| {
+                                    for (val, lbl) in LIBRARY_MODES {
+                                        ui.selectable_value(
+                                            &mut self.new_lib_ch_mode,
+                                            val.into(),
+                                            lbl,
+                                        );
+                                    }
+                                });
+                            if self.new_lib_ch_mode == "show" {
+                                let sel_name = self
+                                    .new_lib_ch_show_id
+                                    .and_then(|id| self.data.shows.iter().find(|s| s.tmdb_id == id))
+                                    .map(|s| s.name.clone())
+                                    .unwrap_or_else(|| "Choose a show…".into());
+                                egui::ComboBox::from_id_salt("lib_ch_show")
+                                    .width(210.0)
+                                    .selected_text(sel_name)
+                                    .show_ui(ui, |ui| {
+                                        for s in &self.data.shows {
+                                            ui.selectable_value(
+                                                &mut self.new_lib_ch_show_id,
+                                                Some(s.tmdb_id),
+                                                &s.name,
+                                            );
+                                        }
+                                    });
+                            }
+                            let can_add =
+                                self.new_lib_ch_mode != "show" || self.new_lib_ch_show_id.is_some();
+                            if ui
+                                .add_enabled(
+                                    can_add,
+                                    egui::Button::new(
+                                        RichText::new("+ Add channel")
+                                            .family(font_semibold())
+                                            .size(13.0)
+                                            .color(GOLD_INK),
+                                    )
+                                    .fill(GOLD)
+                                    .rounding(Rounding::same(7.0)),
+                                )
+                                .clicked()
+                            {
+                                add_lib_ch = true;
+                            }
+                        });
+                    },
+                );
+
+                if add_lib_ch {
+                    let name = if self.new_lib_ch_name.trim().is_empty() {
+                        "Nightfeed Mix".to_string()
+                    } else {
+                        self.new_lib_ch_name.trim().to_string()
+                    };
+                    let next_num = self
+                        .data
+                        .live_tv_lineup
+                        .iter()
+                        .map(|c| c.number)
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    let id = format!("lib-{}", Utc::now().timestamp_millis());
+                    let ch = LiveTvChannel {
+                        id: id.clone(),
+                        name: name.clone(),
+                        number: next_num,
+                        group: "Nightfeed".into(),
+                        logo: String::new(),
+                        tvg_id: format!("nf-{}", id),
+                        url: format!("nightfeed://library/{}", id),
+                        enabled: true,
+                        kind: Some("library".into()),
+                        library_mode: Some(self.new_lib_ch_mode.clone()),
+                        show_tmdb_id: if self.new_lib_ch_mode == "show" {
+                            self.new_lib_ch_show_id
+                        } else {
+                            None
+                        },
+                        epg_custom: Some(true),
+                        ..Default::default()
+                    };
+                    self.data.live_tv_lineup.insert(0, ch);
+                    self.new_lib_ch_name = "Nightfeed Mix".into();
+                    persist_needed = true;
+                    self.set_toast(format!("Added custom channel: {}", name), false);
+                }
+
+                ui.add_space(12.0);
+
+                let custom_indices: Vec<usize> = self
+                    .data
+                    .live_tv_lineup
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| live_tv::is_library_channel(c))
+                    .map(|(i, _)| i)
+                    .collect();
+
+                if custom_indices.is_empty() {
+                    card(ui, |ui| {
+                        ui.label(text_dim(
+                            "No custom library channels yet — create one above to stream your TV shows or movies as a 24/7 Plex Live TV channel.",
+                            13.0,
+                        ));
+                    });
+                } else {
+                    let table_w = ui.available_width();
+                    let pad_x = 14.0_f32;
+                    let col_gap = 10.0_f32;
+                    let w_on = 32.0_f32;
+                    let w_num = 62.0_f32;
+                    let w_icon = 66.0_f32;
+                    let w_plays = 175.0_f32;
+                    let w_act = 136.0_f32;
+                    let rem = (table_w
+                        - pad_x * 2.0
+                        - w_on
+                        - w_num
+                        - w_icon
+                        - w_plays
+                        - w_act
+                        - col_gap * 6.0)
+                        .max(260.0);
+                    let w_name = (rem * 0.42).max(130.0);
+                    let w_now = (rem - w_name).max(130.0);
+
+                    let x_on = pad_x;
+                    let x_num = x_on + w_on + col_gap;
+                    let x_icon = x_num + w_num + col_gap;
+                    let x_name = x_icon + w_icon + col_gap;
+                    let x_plays = x_name + w_name + col_gap;
+                    let x_now = x_plays + w_plays + col_gap;
+                    let x_act = x_now + w_now + col_gap;
+
+                    let col_r = |base: egui::Rect, dx: f32, w: f32| {
+                        egui::Rect::from_min_size(
+                            egui::pos2(base.left() + dx, base.top()),
+                            Vec2::new(w, base.height()),
+                        )
+                    };
+
+                    ScrollArea::vertical().show(ui, |ui| {
+                        Frame::none()
+                            .fill(BG_CARD)
+                            .rounding(Rounding::same(10.0))
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .inner_margin(0.0)
+                            .show(ui, |ui| {
+                                ui.set_width(table_w);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                                    let (hdr_r, _) = ui.allocate_exact_size(
+                                        Vec2::new(table_w, 34.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        hdr_r,
+                                        Rounding {
+                                            nw: 10.0,
+                                            ne: 10.0,
+                                            sw: 0.0,
+                                            se: 0.0,
+                                        },
+                                        BG_TABLE_HEAD,
+                                    );
+                                    for (dx, w, lbl, right_align) in [
+                                        (x_on, w_on, "ON", false),
+                                        (x_num, w_num, "#", false),
+                                        (x_icon, w_icon, "ICON", false),
+                                        (x_name, w_name, "NAME", false),
+                                        (x_plays, w_plays, "PLAYS", false),
+                                        (x_now, w_now, "NOW PLAYING", false),
+                                        (x_act, w_act, "ACTIONS", true),
+                                    ] {
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new().max_rect(col_r(hdr_r, dx, w)),
+                                            |ui| {
+                                                if right_align {
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            field_label(ui, lbl);
+                                                        },
+                                                    );
+                                                } else {
+                                                    ui.horizontal_centered(|ui| {
+                                                        field_label(ui, lbl);
+                                                    });
+                                                }
+                                            },
+                                        );
+                                    }
+
+                                    for (row_pos, &ch_idx) in custom_indices.iter().enumerate() {
+                                        divider(ui);
+                                        let ch_id = self.data.live_tv_lineup[ch_idx].id.clone();
+                                        let is_testing = self.livetv_testing.contains(&ch_id);
+                                        let test_res = self.livetv_test_results.get(&ch_id).cloned();
+                                        let has_sub = is_testing || test_res.is_some();
+                                        let row_h = if has_sub { 58.0 } else { 46.0 };
+                                        let is_last = row_pos + 1 == custom_indices.len();
+                                        let row_round = if is_last {
+                                            Rounding {
+                                                nw: 0.0,
+                                                ne: 0.0,
+                                                sw: 10.0,
+                                                se: 10.0,
+                                            }
+                                        } else {
+                                            Rounding::ZERO
+                                        };
+                                        let (row_r, row_resp) = ui.allocate_exact_size(
+                                            Vec2::new(table_w, row_h),
+                                            egui::Sense::hover(),
+                                        );
+                                        if row_resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                row_r,
+                                                row_round,
+                                                BG_ROW_HOVER,
+                                            );
+                                        } else if row_pos % 2 == 1 {
+                                            ui.painter().rect_filled(
+                                                row_r,
+                                                row_round,
+                                                Color32::from_rgb(26, 27, 33),
+                                            );
+                                        }
+
+                                        let icon_src = live_tv::find_icon_file(&ch_id)
+                                            .map(|p| p.to_string_lossy().to_string())
+                                            .or_else(|| {
+                                                let l = &self.data.live_tv_lineup[ch_idx].logo;
+                                                if l.starts_with("http://")
+                                                    || l.starts_with("https://")
+                                                {
+                                                    Some(l.clone())
+                                                } else {
+                                                    None
+                                                }
+                                            });
+                                        let mode_id = self.data.live_tv_lineup[ch_idx]
+                                            .library_mode
+                                            .clone()
+                                            .unwrap_or_else(|| "random-mix".into());
+                                        let mut plays_lbl = LIBRARY_MODES
+                                            .iter()
+                                            .find(|(id, _)| *id == mode_id)
+                                            .map(|(_, l)| (*l).to_string())
+                                            .unwrap_or(mode_id.clone());
+                                        if mode_id == "show" {
+                                            if let Some(sid) =
+                                                self.data.live_tv_lineup[ch_idx].show_tmdb_id
+                                            {
+                                                if let Some(sh) = self
+                                                    .data
+                                                    .shows
+                                                    .iter()
+                                                    .find(|s| s.tmdb_id == sid)
+                                                {
+                                                    plays_lbl = format!("Show · {}", sh.name);
+                                                }
+                                            }
+                                        }
+                                        let now_playing = st
+                                            .library_now_playing
+                                            .get(&ch_id)
+                                            .cloned()
+                                            .unwrap_or_else(|| "—".into());
+
+                                        // ON
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new().max_rect(col_r(row_r, x_on, w_on)),
+                                            |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    if ui
+                                                        .checkbox(
+                                                            &mut self.data.live_tv_lineup[ch_idx]
+                                                                .enabled,
+                                                            "",
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        persist_needed = true;
+                                                    }
+                                                });
+                                            },
+                                        );
+
+                                        // #
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(col_r(row_r, x_num, w_num)),
+                                            |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    if num_edit_i32(
+                                                        ui,
+                                                        &format!("ltv_cnum_{}", ch_id),
+                                                        &mut self.data.live_tv_lineup[ch_idx]
+                                                            .number,
+                                                        1,
+                                                        99999,
+                                                        54.0,
+                                                    ) {
+                                                        persist_needed = true;
+                                                    }
+                                                });
+                                            },
+                                        );
+
+                                        // Icon
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(col_r(row_r, x_icon, w_icon)),
+                                            |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    self.draw_poster(
+                                                        ui,
+                                                        icon_src.as_deref(),
+                                                        Vec2::new(28.0, 28.0),
+                                                        false,
+                                                    );
+                                                    if small_soft_btn(ui, "…")
+                                                        .on_hover_text("Choose local icon image")
+                                                        .clicked()
+                                                    {
+                                                        pick_icon_for = Some(ch_id.clone());
+                                                    }
+                                                });
+                                            },
+                                        );
+
+                                        // Name
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(col_r(row_r, x_name, w_name)),
+                                            |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    let resp = ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.data.live_tv_lineup[ch_idx]
+                                                                .name,
+                                                        )
+                                                        .margin(egui::Margin::symmetric(8.0, 4.5))
+                                                        .desired_width(w_name - 4.0),
+                                                    );
+                                                    if resp.lost_focus() {
+                                                        persist_needed = true;
+                                                    }
+                                                });
+                                            },
+                                        );
+
+                                        // Plays
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(col_r(row_r, x_plays, w_plays)),
+                                            |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(text_dim(&plays_lbl, 12.0))
+                                                            .truncate(),
+                                                    );
+                                                });
+                                            },
+                                        );
+
+                                        // Now Playing (+ inline Test detail)
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(col_r(row_r, x_now, w_now)),
+                                            |ui| {
+                                                if has_sub {
+                                                    ui.vertical(|ui| {
+                                                        ui.add_space(7.0);
+                                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                                        ui.add(
+                                                            egui::Label::new(text_semibold(
+                                                                &now_playing,
+                                                                12.0,
+                                                            ))
+                                                            .truncate(),
+                                                        );
+                                                        if is_testing {
+                                                            ui.label(text_dim(
+                                                                "Probing file & encoder…",
+                                                                10.5,
+                                                            ));
+                                                        } else if let Some(ref tr) = test_res {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&tr.detail)
+                                                                        .size(10.5)
+                                                                        .color(if tr.ok {
+                                                                            OK_GREEN
+                                                                        } else {
+                                                                            WARN_RED
+                                                                        }),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        }
+                                                    });
+                                                } else {
+                                                    ui.horizontal_centered(|ui| {
+                                                        ui.add(
+                                                            egui::Label::new(text_dim(
+                                                                &now_playing,
+                                                                12.0,
+                                                            ))
+                                                            .truncate(),
+                                                        );
+                                                    });
+                                                }
+                                            },
+                                        );
+
+                                        // Actions: Test + Remove
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(col_r(row_r, x_act, w_act)),
+                                            |ui| {
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        if small_ghost_btn(ui, "Remove").clicked() {
+                                                            delete_id = Some(ch_id.clone());
+                                                        }
+                                                        if is_testing {
+                                                            ui.label(text_dim("…", 12.0));
+                                                        } else if small_soft_btn(ui, "Test")
+                                                            .clicked()
+                                                        {
+                                                            test_channel_id = Some(ch_id.clone());
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
+                            });
+                        ui.add_space(16.0);
+                    });
+                }
+            }
+
+            // ===============================================================
+            // SUB-TAB 3: SOURCE & EPG (Full M3U / Xtream / Direct editor right on Live TV!)
+            // ===============================================================
+            LiveTvSubTab::Source => {
+                ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_max_width(820.0);
+                    section_card(
+                        ui,
+                        "IPTV Playlist & XMLTV Guide Source",
+                        Some("Configure where Nightfeed pulls IPTV channels and TV guide schedules. Streams always stay on your ISP connection, never the torrent VPN."),
+                        Some((src_badge, if src_badge == "None" { "ignored" } else { "gold" })),
+                        |ui| {
+                            field_label(ui, "Source type");
+                            ui.horizontal_wrapped(|ui| {
+                                for (val, lbl) in [
+                                    ("none", "None"),
+                                    ("m3u", "M3U / M3U8 file or URL"),
+                                    ("xtream", "Xtream Codes"),
+                                    ("direct", "Direct stream URL"),
+                                ] {
+                                    if filter_pill(
+                                        ui,
+                                        self.data.settings.live_tv_source_type == val,
+                                        lbl,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.data.settings.live_tv_source_type = val.into();
+                                        persist_needed = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(10.0);
+
+                            match self.data.settings.live_tv_source_type.as_str() {
+                                "m3u" => {
+                                    field_label(ui, "M3U URL or local file path");
+                                    ui.horizontal(|ui| {
+                                        let w = (ui.available_width() - 98.0).max(180.0);
+                                        if ui
+                                            .add(input_singleline(
+                                                &mut self.data.settings.live_tv_m3u_url,
+                                                "https://…/playlist.m3u or C:\\path\\playlist.m3u8",
+                                                w,
+                                            ))
+                                            .changed()
+                                        {
+                                            self.settings_dirty = true;
+                                        }
+                                        if soft_btn(ui, "Browse…").clicked() {
+                                            if let Some(p) = rfd::FileDialog::new()
+                                                .add_filter("M3U Playlist", &["m3u", "m3u8", "txt"])
+                                                .pick_file()
+                                            {
+                                                self.data.settings.live_tv_m3u_url =
+                                                    p.to_string_lossy().to_string();
+                                                persist_needed = true;
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    field_label(ui, "XMLTV Guide URL (optional, supports .xml and .xml.gz)");
+                                    if ui
+                                        .add(input_singleline(
+                                            &mut self.data.settings.live_tv_xmltv_url,
+                                            "https://…/epg.xml.gz",
+                                            f32::INFINITY,
+                                        ))
+                                        .changed()
+                                    {
+                                        self.settings_dirty = true;
+                                    }
+                                }
+                                "xtream" => {
+                                    ui.columns(2, |cols| {
+                                        cols[0].vertical(|ui| {
+                                            field_label(ui, "Xtream Host");
+                                            if ui
+                                                .add(input_singleline(
+                                                    &mut self.data.settings.live_tv_xtream_host,
+                                                    "http://provider.example:8080 or host",
+                                                    f32::INFINITY,
+                                                ))
+                                                .changed()
+                                            {
+                                                self.settings_dirty = true;
+                                            }
+                                        });
+                                        cols[1].vertical(|ui| {
+                                            field_label(ui, "Port (when not in Host)");
+                                            if num_edit_u16(
+                                                ui,
+                                                "ltv_xtream_port",
+                                                &mut self.data.settings.live_tv_xtream_port,
+                                                1,
+                                                65535,
+                                                120.0,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.columns(2, |cols| {
+                                        cols[0].vertical(|ui| {
+                                            field_label(ui, "Username");
+                                            if ui
+                                                .add(input_singleline(
+                                                    &mut self.data.settings.live_tv_xtream_username,
+                                                    "Xtream username",
+                                                    f32::INFINITY,
+                                                ))
+                                                .changed()
+                                            {
+                                                self.settings_dirty = true;
+                                            }
+                                        });
+                                        cols[1].vertical(|ui| {
+                                            field_label(ui, "Password (never logged)");
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.data.settings.live_tv_xtream_password,
+                                                    )
+                                                    .password(true)
+                                                    .margin(egui::Margin::symmetric(10.0, 7.0))
+                                                    .desired_width(f32::INFINITY),
+                                                )
+                                                .changed()
+                                            {
+                                                self.settings_dirty = true;
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(8.0);
+                                    field_label(ui, "XMLTV Guide URL override (optional — leave blank for Xtream EPG)");
+                                    if ui
+                                        .add(input_singleline(
+                                            &mut self.data.settings.live_tv_xmltv_url,
+                                            "Optional custom .xml or .xml.gz URL",
+                                            f32::INFINITY,
+                                        ))
+                                        .changed()
+                                    {
+                                        self.settings_dirty = true;
+                                    }
+                                    ui.add_space(10.0);
+                                    if setting_toggle_row(
+                                        ui,
+                                        "Use HLS (.m3u8) instead of MPEG-TS",
+                                        Some("Enable if your provider works more reliably over HLS; Nightfeed converts HLS to MPEG-TS for Plex automatically."),
+                                        &mut self.data.settings.live_tv_xtream_hls,
+                                    ) {
+                                        persist_needed = true;
+                                    }
+                                }
+                                "direct" => {
+                                    field_label(ui, "Direct stream URL");
+                                    if ui
+                                        .add(input_singleline(
+                                            &mut self.data.settings.live_tv_direct_url,
+                                            "https://…/stream.m3u8 or .ts",
+                                            f32::INFINITY,
+                                        ))
+                                        .changed()
+                                    {
+                                        self.settings_dirty = true;
+                                    }
+                                    ui.add_space(8.0);
+                                    field_label(ui, "Channel name");
+                                    if ui
+                                        .add(input_singleline(
+                                            &mut self.data.settings.live_tv_direct_name,
+                                            "e.g. Live News HD",
+                                            300.0,
+                                        ))
+                                        .changed()
+                                    {
+                                        self.settings_dirty = true;
+                                    }
+                                }
+                                _ => {
+                                    ui.label(text_dim(
+                                        "Select M3U, Xtream Codes, or Direct stream above to import IPTV channels, or use Custom Library Channels to build 24/7 channels from your own shows & movies.",
+                                        12.5,
+                                    ));
+                                }
+                            }
+
+                            ui.add_space(12.0);
+                            divider(ui);
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if primary_btn(
+                                    ui,
+                                    if self.livetv_refreshing {
+                                        "Refreshing…"
+                                    } else {
+                                        "Save & Refresh Playlist"
+                                    },
+                                )
+                                .clicked()
+                                    && !self.livetv_refreshing
+                                {
+                                    do_refresh = true;
+                                }
+                                if soft_btn(ui, "Save source").clicked() {
+                                    persist_needed = true;
+                                    self.settings_dirty = false;
+                                    self.set_toast("Live TV source saved", false);
+                                }
+                            });
+                        },
+                    );
+                });
+            }
+        }
+
+        if let Some(cid) = pick_icon_for {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"])
+                .pick_file()
+            {
+                match live_tv::save_channel_icon_file(&cid, &path) {
+                    Ok(dest) => {
+                        self.posters.invalidate(&dest);
+                        if let Some(ch) = self.data.live_tv_lineup.iter_mut().find(|c| c.id == cid) {
+                            ch.logo = dest;
+                            ch.logo_custom = Some(true);
+                        }
+                        persist_needed = true;
+                        self.set_toast("Channel icon updated", false);
+                    }
+                    Err(e) => self.set_toast(format!("Could not save icon: {}", e), true),
+                }
+            }
+        }
         if let Some(did) = delete_id {
             self.data.live_tv_lineup.retain(|c| c.id != did);
-            changed = true;
+            self.livetv_test_results.remove(&did);
+            persist_needed = true;
         }
-        if changed {
+        if persist_needed {
             self.persist();
+        }
+        if do_refresh {
+            let ctx = ui.ctx().clone();
+            self.refresh_live_tv(&ctx);
+        }
+        if let Some(tid) = test_channel_id {
+            let ctx = ui.ctx().clone();
+            self.test_live_tv_channel(&ctx, tid);
+        }
+    }
+
+    fn render_epg_picker_modal(&mut self, ctx: &egui::Context) {
+        let Some(target_id) = self.livetv_epg_picker_for.clone() else {
+            return;
+        };
+        let ch_name = self
+            .data
+            .live_tv_lineup
+            .iter()
+            .find(|c| c.id == target_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Channel".into());
+
+        let mut close = false;
+        let mut chosen_epg: Option<String> = None;
+
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("epg_modal_backdrop"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(screen, Rounding::ZERO, Color32::from_black_alpha(175));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+
+        let modal_w = (screen.width() - 120.0).clamp(500.0, 680.0);
+        egui::Window::new("Pick EPG Channel")
+            .id(egui::Id::new("epg_picker_modal"))
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(modal_w, 480.0))
+            .order(egui::Order::Foreground)
+            .frame(
+                Frame::none()
+                    .fill(BG_CARD)
+                    .rounding(Rounding::same(12.0))
+                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                    .shadow(Shadow {
+                        offset: Vec2::new(0.0, 18.0),
+                        blur: 40.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(190),
+                    })
+                    .inner_margin(0.0),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    Frame::none()
+                        .fill(BG_TABLE_HEAD)
+                        .rounding(Rounding {
+                            nw: 12.0,
+                            ne: 12.0,
+                            sw: 0.0,
+                            se: 0.0,
+                        })
+                        .inner_margin(egui::Margin::symmetric(20.0, 14.0))
+                        .show(ui, |ui| {
+                            ui.set_width(modal_w - 40.0);
+                            ui.horizontal(|ui| {
+                                ui.label(text_bold(format!("Pick EPG ID — {}", ch_name), 15.5));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ghost_btn(ui, "✕ Close").clicked() {
+                                        close = true;
+                                    }
+                                });
+                            });
+                        });
+                    divider(ui);
+
+                    Frame::none()
+                        .inner_margin(egui::Margin::symmetric(20.0, 14.0))
+                        .show(ui, |ui| {
+                            ui.set_width(modal_w - 40.0);
+                            ui.horizontal(|ui| {
+                                ui.add(input_singleline(
+                                    &mut self.livetv_epg_picker_query,
+                                    "Filter loaded XMLTV guide channels…",
+                                    (modal_w - 170.0).max(200.0),
+                                ));
+                                if soft_btn(ui, "Clear EPG ID").clicked() {
+                                    chosen_epg = Some(String::new());
+                                }
+                            });
+                            ui.add_space(10.0);
+
+                            let options = self.live_tv.epg_options();
+                            if options.is_empty() {
+                                ui.add_space(24.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(text_semibold("No XMLTV EPG channels loaded", 14.5));
+                                    ui.add_space(4.0);
+                                    ui.label(text_dim(
+                                        "Add an XMLTV URL or Xtream source and click Refresh playlist & EPG.",
+                                        12.5,
+                                    ));
+                                });
+                            } else {
+                                let q = self.livetv_epg_picker_query.trim().to_ascii_lowercase();
+                                let matches: Vec<(String, String)> = options
+                                    .into_iter()
+                                    .filter(|(id, name)| {
+                                        q.is_empty()
+                                            || id.to_ascii_lowercase().contains(&q)
+                                            || name.to_ascii_lowercase().contains(&q)
+                                    })
+                                    .take(200)
+                                    .collect();
+                                ui.label(text_muted(
+                                    format!("Showing {} match(es) — click a channel to assign", matches.len()),
+                                    11.5,
+                                ));
+                                ui.add_space(6.0);
+                                divider(ui);
+                                ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
+                                    let row_w = modal_w - 44.0;
+                                    for (id, name) in matches {
+                                        let (r, resp) = ui.allocate_exact_size(
+                                            Vec2::new(row_w, 34.0),
+                                            egui::Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                r,
+                                                Rounding::same(6.0),
+                                                BG_ROW_HOVER,
+                                            );
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(r.shrink2(Vec2::new(8.0, 0.0))),
+                                            |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    ui.label(text_semibold(&name, 13.0));
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            ui.label(text_mono(&id, 11.5, TEXT_MUTED));
+                                                        },
+                                                    );
+                                                });
+                                            },
+                                        );
+                                        if resp.clicked() {
+                                            chosen_epg = Some(id);
+                                        }
+                                        divider(ui);
+                                    }
+                                });
+                            }
+                        });
+                });
+            });
+
+        if let Some(epg_id) = chosen_epg {
+            if let Some(ch) = self
+                .data
+                .live_tv_lineup
+                .iter_mut()
+                .find(|c| c.id == target_id)
+            {
+                ch.tvg_id = epg_id;
+                ch.epg_custom = Some(true);
+            }
+            self.persist();
+            close = true;
+        }
+        if close {
+            self.livetv_epg_picker_for = None;
+            self.livetv_epg_picker_query.clear();
         }
     }
 
@@ -4891,19 +6416,20 @@ impl NightfeedApp {
         let tg_st = self.telegram.status();
         let portal_st = self.web_portal.status();
 
+        // Top Settings Header + Sticky Save Bar
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(text_bold("Settings", 26.0));
                 ui.label(text_dim(
-                    "All settings are shared directly with Stable (Electron)",
-                    13.0,
+                    "Shared directly with Stable (Electron) — changes apply immediately after Save",
+                    12.5,
                 ));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if primary_btn(
                     ui,
                     if self.settings_dirty {
-                        "Save settings *"
+                        "Save changes"
                     } else {
                         "Save settings"
                     },
@@ -4914,9 +6440,13 @@ impl NightfeedApp {
                     self.settings_dirty = false;
                     self.set_toast("Settings saved (shared with Electron)", false);
                 }
+                if self.settings_dirty {
+                    ui.add_space(6.0);
+                    badge(ui, "Unsaved changes", "gold");
+                }
             });
         });
-        ui.add_space(12.0);
+        ui.add_space(14.0);
 
         let mut do_check_updates = false;
         let mut do_download_update = false;
@@ -4934,1074 +6464,1841 @@ impl NightfeedApp {
         let mut do_regen_mcp = false;
         let mut do_copy_mcp = false;
         let mut do_export_backup = false;
+        let mut do_pick_import_backup = false;
+        let mut do_confirm_import_backup = false;
 
-        let vpn_pill: (String, &str) = match vpn_st.state {
-            VpnConnectionState::Connected => (
-                vpn_st
-                    .bind_address
-                    .clone()
-                    .unwrap_or_else(|| "Connected".into()),
-                "connected",
-            ),
-            VpnConnectionState::Connecting => ("Connecting…".into(), "gold"),
-            VpnConnectionState::Error => ("Error".into(), "error"),
-            VpnConnectionState::Disconnected => {
-                if vpn_st.kill_switch {
-                    ("Kill switch ON".into(), "error")
-                } else {
-                    ("Disconnected".into(), "ignored")
-                }
-            }
+        let vpn_dot = match vpn_st.state {
+            VpnConnectionState::Connected => Some(OK_GREEN),
+            VpnConnectionState::Connecting => Some(GOLD),
+            VpnConnectionState::Error => Some(WARN_RED),
+            VpnConnectionState::Disconnected => vpn_st.kill_switch.then_some(WARN_RED),
         };
-        let ltv_pill = if ltv_st.listening {
-            ("Online", "online")
+        let ltv_dot = if ltv_st.listening {
+            Some(OK_GREEN)
         } else if ltv_st.enabled {
-            ("Error", "error")
+            Some(WARN_RED)
         } else {
-            ("Off", "ignored")
+            None
         };
-        let tg_pill = if tg_st.polling {
-            ("Polling", "online")
+        let tg_dot = if tg_st.polling {
+            Some(OK_GREEN)
         } else if tg_st.enabled {
-            ("Check token", "error")
+            Some(WARN_RED)
         } else {
-            ("Off", "ignored")
+            None
         };
-        let portal_pill = if portal_st.listening {
-            ("Listening", "online")
+        let portal_dot = if portal_st.listening {
+            Some(OK_GREEN)
         } else if portal_st.enabled {
-            ("Error", "error")
+            Some(WARN_RED)
         } else {
-            ("Off", "ignored")
+            None
         };
-        let ftp_pill = if self.data.settings.ftp_enabled {
-            ("Enabled", "online")
-        } else {
-            ("Off", "ignored")
-        };
-        let mcp_pill = if mcp_st.running {
-            ("Running", "online")
+        let ftp_dot = self.data.settings.ftp_enabled.then_some(OK_GREEN);
+        let mcp_dot = if mcp_st.running {
+            Some(OK_GREEN)
         } else if mcp_st.enabled {
-            ("Error", "error")
+            Some(WARN_RED)
         } else {
-            ("Off", "ignored")
+            None
         };
-        let upd_pill = if self.update_available.is_some() {
-            ("Update ready", "gold")
-        } else if self.data.settings.update_channel == "beta" {
-            ("Beta · Rust", "gold")
-        } else {
-            ("Stable · Electron", "info")
-        };
+        let upd_dot = (self.update_available.is_some() || self.ovpn_available.is_some()).then_some(GOLD);
 
-        ScrollArea::vertical().show(ui, |ui| {
-            // 1. Updates & Release Channel
-            collapsible_section(
-                ui,
-                "sec_updates",
-                "UPDATES & RELEASE CHANNEL",
-                true,
-                Some(upd_pill),
-                |ui| {
-                    ui.columns(2, |cols| {
-                        cols[0].vertical(|ui| {
-                            field_label(ui, "App version");
-                            ui.label(text_semibold(
-                                format!("v{} (Native Rust Beta)", APP_VERSION),
-                                14.0,
-                            ));
-                        });
-                        cols[1].vertical(|ui| {
-                            field_label(ui, "Release channel");
-                            let prev = self.data.settings.update_channel.clone();
-                            egui::ComboBox::from_id_salt("update_channel")
-                                .width(240.0)
-                                .selected_text(if self.data.settings.update_channel == "stable" {
-                                    "Stable (Electron)"
-                                } else {
-                                    "Beta (Native Rust rewrite)"
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.data.settings.update_channel,
-                                        "stable".into(),
-                                        "Stable (Electron)",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.data.settings.update_channel,
-                                        "beta".into(),
-                                        "Beta (Native Rust rewrite)",
-                                    );
-                                });
-                            if self.data.settings.update_channel != prev {
-                                self.settings_dirty = true;
-                                self.update_available = None;
-                                self.update_installer_path = None;
-                                self.update_message = Some(
-                                    "Channel changed — click Check for updates to switch builds"
-                                        .into(),
+        let avail_w = ui.available_width();
+        let avail_h = ui.available_height();
+        let nav_w = 204.0_f32;
+        let gap = 18.0_f32;
+        let pane_w = (avail_w - nav_w - gap - 2.0).max(340.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+
+            // Left Category Navigation Rail
+            Frame::none()
+                .fill(BG_CARD)
+                .rounding(Rounding::same(11.0))
+                .stroke(Stroke::new(1.0_f32, BORDER))
+                .inner_margin(egui::Margin::symmetric(10.0, 12.0))
+                .show(ui, |ui| {
+                    ui.set_width(nav_w - 20.0);
+                    ui.set_min_height((avail_h - 32.0).max(360.0));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+
+                        let groups: [(&str, &[(SettingsSection, &str, Option<Color32>)]); 3] = [
+                            (
+                                "CORE",
+                                &[
+                                    (SettingsSection::Library, "Library Folders", None),
+                                    (SettingsSection::Quality, "Quality & Filters", None),
+                                    (SettingsSection::Downloads, "Downloads & Auto", None),
+                                    (SettingsSection::Indexers, "Torrent Indexers", None),
+                                ],
+                            ),
+                            (
+                                "SERVICES",
+                                &[
+                                    (SettingsSection::Vpn, "VPN (OpenVPN)", vpn_dot),
+                                    (SettingsSection::LiveTv, "Live TV (Plex)", ltv_dot),
+                                    (SettingsSection::Telegram, "Telegram Bot", tg_dot),
+                                    (SettingsSection::WebPortal, "Web Portal", portal_dot),
+                                    (SettingsSection::Ftp, "FTP Auto-Upload", ftp_dot),
+                                    (SettingsSection::Mcp, "AI Agents (MCP)", mcp_dot),
+                                ],
+                            ),
+                            (
+                                "SYSTEM",
+                                &[(
+                                    SettingsSection::UpdatesBackup,
+                                    "Updates & Backup",
+                                    upd_dot,
+                                )],
+                            ),
+                        ];
+
+                        for (g_idx, (g_name, items)) in groups.iter().enumerate() {
+                            if g_idx > 0 {
+                                ui.add_space(10.0);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new(*g_name)
+                                        .family(font_semibold())
+                                        .size(9.5)
+                                        .color(Color32::from_rgb(86, 85, 81)),
                                 );
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.update_checking && !self.update_downloading,
-                                egui::Button::new(if self.update_checking {
-                                    "Checking…"
-                                } else {
-                                    "Check for updates"
-                                }),
-                            )
-                            .clicked()
-                        {
-                            do_check_updates = true;
-                        }
-                        if self.update_available.is_some() && self.update_installer_path.is_none() {
-                            if ui
-                                .add_enabled(
-                                    !self.update_downloading,
-                                    egui::Button::new(match self.update_progress {
-                                        Some(p) if self.update_downloading => {
-                                            format!("Downloading {}%", p)
-                                        }
-                                        _ => "Download installer".into(),
-                                    }),
-                                )
-                                .clicked()
-                            {
-                                do_download_update = true;
-                            }
-                        }
-                        if let Some(ref installer) = self.update_installer_path {
-                            if primary_btn(ui, "Restart & install").clicked() {
-                                do_install_update = Some(installer.clone());
-                            }
-                        }
-                    });
-                    if let Some(ref msg) = self.update_message {
-                        ui.label(
-                            RichText::new(msg).size(12.5).color(if self.update_error.is_some() {
-                                WARN_RED
-                            } else {
-                                TEXT_SECONDARY
-                            }),
-                        );
-                    }
-                },
-            );
-
-            ui.add_space(10.0);
-
-            // 2. OpenVPN Split Tunnel + Version Checker
-            collapsible_section(
-                ui,
-                "sec_vpn",
-                "VPN (OPENVPN TORRENT-ONLY SPLIT TUNNEL)",
-                true,
-                Some((vpn_pill.0.as_str(), vpn_pill.1)),
-                |ui| {
-                    ui.label(text_semibold(&vpn_st.message, 13.5));
-                    let ovpn_summary = match (&vpn_st.openvpn_version, &vpn_st.openvpn_path) {
-                        (Some(v), Some(p)) => format!("v{} ({})", v, p),
-                        (None, Some(p)) => p.clone(),
-                        _ => "Not installed".into(),
-                    };
-                    ui.label(text_dim(
-                        format!(
-                            "OpenVPN: {} · Profile: {}",
-                            ovpn_summary,
-                            vpn_st.config_name.as_deref().unwrap_or("None")
-                        ),
-                        12.0,
-                    ));
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.ovpn_checking && !self.ovpn_downloading,
-                                egui::Button::new(if self.ovpn_checking {
-                                    "Checking OpenVPN…"
-                                } else {
-                                    "Check OpenVPN update"
-                                }),
-                            )
-                            .clicked()
-                        {
-                            do_check_ovpn = true;
-                        }
-                        if soft_btn(ui, "Re-detect").clicked() {
-                            do_redetect_ovpn = true;
-                        }
-                        if let Some(ref info) = self.ovpn_available {
-                            if self.ovpn_installer_path.is_none() {
-                                let label = match self.ovpn_progress {
-                                    Some(p) if self.ovpn_downloading => {
-                                        format!("Downloading OpenVPN… {}%", p)
-                                    }
-                                    _ => format!("Download OpenVPN v{}", info.version),
-                                };
-                                if ui
-                                    .add_enabled(!self.ovpn_downloading, egui::Button::new(label))
+                            });
+                            ui.add_space(3.0);
+                            for &(sec, lbl, dot) in *items {
+                                if settings_nav_item(ui, self.settings_section == sec, lbl, dot)
                                     .clicked()
                                 {
-                                    do_download_ovpn = true;
+                                    self.settings_section = sec;
                                 }
                             }
                         }
-                        if let Some(ref msi) = self.ovpn_installer_path {
-                            let ver_lbl = self
-                                .ovpn_available
-                                .as_ref()
-                                .map(|i| format!("Install OpenVPN v{}", i.version))
-                                .unwrap_or_else(|| "Install OpenVPN".into());
-                            if primary_btn(ui, &ver_lbl).clicked() {
-                                do_install_ovpn = Some(msi.clone());
-                            }
-                        }
                     });
-                    if let Some(ref msg) = self.ovpn_message {
-                        ui.label(
-                            RichText::new(msg).size(12.0).color(if self.ovpn_error.is_some() {
-                                WARN_RED
-                            } else if self.ovpn_available.is_some() {
-                                GOLD
-                            } else {
-                                OK_GREEN
-                            }),
-                        );
-                    }
-                    divider(ui);
-                    if ui
-                        .checkbox(
-                            &mut self.data.settings.vpn_enabled,
-                            "Enable OpenVPN auto-connect on launch",
-                        )
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                    if ui
-                        .checkbox(
-                            &mut self.data.settings.vpn_require_for_torrents,
-                            "Kill switch: require VPN connected for all torrents",
-                        )
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                    ui.columns(2, |cols| {
-                        cols[0].vertical(|ui| {
-                            field_label(ui, "VPN username");
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.data.settings.vpn_username)
-                                        .margin(egui::Margin::symmetric(10.0, 6.5))
-                                        .desired_width(f32::INFINITY),
-                                )
-                                .changed()
-                            {
-                                self.settings_dirty = true;
-                            }
-                        });
-                        cols[1].vertical(|ui| {
-                            field_label(ui, "VPN password");
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.data.settings.vpn_password)
-                                        .password(true)
-                                        .margin(egui::Margin::symmetric(10.0, 6.5))
-                                        .desired_width(f32::INFINITY),
-                                )
-                                .changed()
-                            {
-                                self.settings_dirty = true;
-                            }
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        if soft_btn(ui, "Import .ovpn…").clicked() {
-                            do_import_ovpn = true;
-                        }
-                        if vpn_st.state == VpnConnectionState::Connected
-                            || vpn_st.state == VpnConnectionState::Connecting
-                        {
-                            if danger_btn(ui, "Disconnect").clicked() {
-                                do_disconnect_ovpn = true;
-                            }
-                        } else if primary_btn(ui, "Connect VPN").clicked() {
-                            do_connect_ovpn = true;
-                        }
-                    });
-                },
-            );
+                });
 
-            ui.add_space(10.0);
+            // Right Focused Category Workspace
+            ui.allocate_ui(Vec2::new(pane_w, avail_h), |ui| {
+                ScrollArea::vertical()
+                    .id_salt("settings_pane_scroll")
+                    .show(ui, |ui| {
+                        let content_w = (pane_w - 14.0).min(820.0);
+                        ui.set_width(content_w);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 14.0;
 
-            // 3. Library & Download Folders
-            collapsible_section(
-                ui,
-                "sec_folders",
-                "LIBRARY & DOWNLOAD FOLDERS",
-                true,
-                None,
-                |ui| {
-                    field_label(ui, "TV Shows folder");
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 96.0).max(160.0);
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.data.settings.library_root)
-                                    .margin(egui::Margin::symmetric(10.0, 6.5))
-                                    .desired_width(w),
-                            )
-                            .changed()
-                        {
-                            if let Some(first) = self.data.settings.library_roots.first_mut() {
-                                *first = self.data.settings.library_root.clone();
-                            } else {
-                                self.data
-                                    .settings
-                                    .library_roots
-                                    .push(self.data.settings.library_root.clone());
-                            }
-                            self.settings_dirty = true;
-                        }
-                        if soft_btn(ui, "Browse…").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                let p = dir.to_string_lossy().to_string();
-                                self.data.settings.library_root = p.clone();
-                                if let Some(first) = self.data.settings.library_roots.first_mut() {
-                                    *first = p;
-                                } else {
-                                    self.data.settings.library_roots.push(p);
+                            match self.settings_section {
+                                // ---------------------------------------------------
+                                // 1. LIBRARY FOLDERS (Multi-root TV & Movies + Staging)
+                                // ---------------------------------------------------
+                                SettingsSection::Library => {
+                                    section_card(
+                                        ui,
+                                        "TV Library Roots",
+                                        Some("The top folder is used for new shows. Existing season folders in any listed library are automatically reused."),
+                                        None,
+                                        |ui| {
+                                            if self.data.settings.library_roots.is_empty()
+                                                && !self.data.settings.library_root.is_empty()
+                                            {
+                                                self.data
+                                                    .settings
+                                                    .library_roots
+                                                    .push(self.data.settings.library_root.clone());
+                                            }
+                                            let mut swap: Option<(usize, usize)> = None;
+                                            let mut remove_idx: Option<usize> = None;
+                                            let len = self.data.settings.library_roots.len();
+                                            for i in 0..len {
+                                                let row_avail = ui.available_width();
+                                                ui.horizontal(|ui| {
+                                                    if i == 0 {
+                                                        badge(ui, "Default", "gold");
+                                                    } else {
+                                                        ui.add_space(60.0);
+                                                    }
+                                                    let input_w = (row_avail - 266.0).max(140.0);
+                                                    if ui
+                                                        .add(input_singleline(
+                                                            &mut self.data.settings.library_roots[i],
+                                                            "E:\\TV-Shows",
+                                                            input_w,
+                                                        ))
+                                                        .changed()
+                                                    {
+                                                        if i == 0 {
+                                                            self.data.settings.library_root =
+                                                                self.data.settings.library_roots[0]
+                                                                    .clone();
+                                                        }
+                                                        self.settings_dirty = true;
+                                                    }
+                                                    if ui
+                                                        .add_enabled(i > 0, egui::Button::new("↑").rounding(Rounding::same(6.0)))
+                                                        .on_hover_text("Move up")
+                                                        .clicked()
+                                                    {
+                                                        swap = Some((i, i - 1));
+                                                    }
+                                                    if ui
+                                                        .add_enabled(i + 1 < len, egui::Button::new("↓").rounding(Rounding::same(6.0)))
+                                                        .on_hover_text("Move down")
+                                                        .clicked()
+                                                    {
+                                                        swap = Some((i, i + 1));
+                                                    }
+                                                    if small_ghost_btn(ui, "Remove").clicked() {
+                                                        remove_idx = Some(i);
+                                                    }
+                                                });
+                                            }
+                                            if let Some((a, b)) = swap {
+                                                self.data.settings.library_roots.swap(a, b);
+                                                self.data.settings.library_root = self
+                                                    .data
+                                                    .settings
+                                                    .library_roots
+                                                    .first()
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                self.settings_dirty = true;
+                                            }
+                                            if let Some(rm) = remove_idx {
+                                                self.data.settings.library_roots.remove(rm);
+                                                self.data.settings.library_root = self
+                                                    .data
+                                                    .settings
+                                                    .library_roots
+                                                    .first()
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(4.0);
+                                            if soft_btn(ui, "+ Add TV folder…").clicked() {
+                                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                                    let p = dir.to_string_lossy().to_string();
+                                                    if !self
+                                                        .data
+                                                        .settings
+                                                        .library_roots
+                                                        .iter()
+                                                        .any(|r| r.eq_ignore_ascii_case(&p))
+                                                    {
+                                                        self.data.settings.library_roots.push(p);
+                                                        self.data.settings.library_root = self
+                                                            .data
+                                                            .settings
+                                                            .library_roots
+                                                            .first()
+                                                            .cloned()
+                                                            .unwrap_or_default();
+                                                        self.settings_dirty = true;
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
+
+                                    section_card(
+                                        ui,
+                                        "Movie Library Roots",
+                                        Some("The top folder is used for new movies. Existing '{Title} ({Year})' folders in any listed library are reused."),
+                                        None,
+                                        |ui| {
+                                            if self.data.settings.movie_library_roots.is_empty()
+                                                && !self.data.settings.movie_library_root.is_empty()
+                                            {
+                                                self.data.settings.movie_library_roots.push(
+                                                    self.data.settings.movie_library_root.clone(),
+                                                );
+                                            }
+                                            let mut swap: Option<(usize, usize)> = None;
+                                            let mut remove_idx: Option<usize> = None;
+                                            let len = self.data.settings.movie_library_roots.len();
+                                            for i in 0..len {
+                                                let row_avail = ui.available_width();
+                                                ui.horizontal(|ui| {
+                                                    if i == 0 {
+                                                        badge(ui, "Default", "gold");
+                                                    } else {
+                                                        ui.add_space(60.0);
+                                                    }
+                                                    let input_w = (row_avail - 266.0).max(140.0);
+                                                    if ui
+                                                        .add(input_singleline(
+                                                            &mut self.data.settings.movie_library_roots[i],
+                                                            "E:\\Movies",
+                                                            input_w,
+                                                        ))
+                                                        .changed()
+                                                    {
+                                                        if i == 0 {
+                                                            self.data.settings.movie_library_root =
+                                                                self.data
+                                                                    .settings
+                                                                    .movie_library_roots[0]
+                                                                    .clone();
+                                                        }
+                                                        self.settings_dirty = true;
+                                                    }
+                                                    if ui
+                                                        .add_enabled(i > 0, egui::Button::new("↑").rounding(Rounding::same(6.0)))
+                                                        .on_hover_text("Move up")
+                                                        .clicked()
+                                                    {
+                                                        swap = Some((i, i - 1));
+                                                    }
+                                                    if ui
+                                                        .add_enabled(i + 1 < len, egui::Button::new("↓").rounding(Rounding::same(6.0)))
+                                                        .on_hover_text("Move down")
+                                                        .clicked()
+                                                    {
+                                                        swap = Some((i, i + 1));
+                                                    }
+                                                    if small_ghost_btn(ui, "Remove").clicked() {
+                                                        remove_idx = Some(i);
+                                                    }
+                                                });
+                                            }
+                                            if let Some((a, b)) = swap {
+                                                self.data.settings.movie_library_roots.swap(a, b);
+                                                self.data.settings.movie_library_root = self
+                                                    .data
+                                                    .settings
+                                                    .movie_library_roots
+                                                    .first()
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                self.settings_dirty = true;
+                                            }
+                                            if let Some(rm) = remove_idx {
+                                                self.data.settings.movie_library_roots.remove(rm);
+                                                self.data.settings.movie_library_root = self
+                                                    .data
+                                                    .settings
+                                                    .movie_library_roots
+                                                    .first()
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(4.0);
+                                            if soft_btn(ui, "+ Add Movie folder…").clicked() {
+                                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                                    let p = dir.to_string_lossy().to_string();
+                                                    if !self
+                                                        .data
+                                                        .settings
+                                                        .movie_library_roots
+                                                        .iter()
+                                                        .any(|r| r.eq_ignore_ascii_case(&p))
+                                                    {
+                                                        self.data
+                                                            .settings
+                                                            .movie_library_roots
+                                                            .push(p);
+                                                        self.data.settings.movie_library_root = self
+                                                            .data
+                                                            .settings
+                                                            .movie_library_roots
+                                                            .first()
+                                                            .cloned()
+                                                            .unwrap_or_default();
+                                                        self.settings_dirty = true;
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
+
+                                    section_card(
+                                        ui,
+                                        "Process / Staging Folder (Optional)",
+                                        Some("Download here first, verify resolution and minimum size, rename, then move cleanly into your library."),
+                                        None,
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                let w = (ui.available_width() - 116.0).max(160.0);
+                                                if ui
+                                                    .add(input_singleline(
+                                                        &mut self.data.settings.process_folder,
+                                                        "Leave blank to download straight into the library",
+                                                        w,
+                                                    ))
+                                                    .changed()
+                                                {
+                                                    self.settings_dirty = true;
+                                                }
+                                                if soft_btn(ui, "Browse…").clicked() {
+                                                    if let Some(dir) =
+                                                        rfd::FileDialog::new().pick_folder()
+                                                    {
+                                                        self.data.settings.process_folder =
+                                                            dir.to_string_lossy().to_string();
+                                                        self.settings_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                        },
+                                    );
                                 }
-                                self.settings_dirty = true;
-                            }
-                        }
-                    });
-                    field_label(ui, "Movies folder");
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 96.0).max(160.0);
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(
-                                    &mut self.data.settings.movie_library_root,
-                                )
-                                .margin(egui::Margin::symmetric(10.0, 6.5))
-                                .desired_width(w),
-                            )
-                            .changed()
-                        {
-                            if let Some(first) = self.data.settings.movie_library_roots.first_mut()
-                            {
-                                *first = self.data.settings.movie_library_root.clone();
-                            } else {
-                                self.data
-                                    .settings
-                                    .movie_library_roots
-                                    .push(self.data.settings.movie_library_root.clone());
-                            }
-                            self.settings_dirty = true;
-                        }
-                        if soft_btn(ui, "Browse…").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                let p = dir.to_string_lossy().to_string();
-                                self.data.settings.movie_library_root = p.clone();
-                                if let Some(first) =
-                                    self.data.settings.movie_library_roots.first_mut()
-                                {
-                                    *first = p;
-                                } else {
-                                    self.data.settings.movie_library_roots.push(p);
+
+                                // ---------------------------------------------------
+                                // 2. QUALITY & FILTERS
+                                // ---------------------------------------------------
+                                SettingsSection::Quality => {
+                                    section_card(
+                                        ui,
+                                        "Resolution Targets",
+                                        Some("Preferred resolution is picked first; Nightfeed never auto-keeps a release below the minimum resolution."),
+                                        None,
+                                        |ui| {
+                                            ui.columns(2, |cols| {
+                                                cols[0].vertical(|ui| {
+                                                    field_label(ui, "TV Preferred Resolution");
+                                                    let prev = self.data.settings.default_resolution.clone();
+                                                    egui::ComboBox::from_id_salt("tv_pref")
+                                                        .width(180.0)
+                                                        .selected_text(&self.data.settings.default_resolution)
+                                                        .show_ui(ui, |ui| {
+                                                            for r in ["720p", "1080p", "2160p"] {
+                                                                ui.selectable_value(&mut self.data.settings.default_resolution, r.into(), r);
+                                                            }
+                                                        });
+                                                    if self.data.settings.default_resolution != prev {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                    ui.add_space(10.0);
+                                                    field_label(ui, "TV Minimum Resolution");
+                                                    let prev_min = self.data.settings.minimum_resolution.clone();
+                                                    egui::ComboBox::from_id_salt("tv_min")
+                                                        .width(180.0)
+                                                        .selected_text(&self.data.settings.minimum_resolution)
+                                                        .show_ui(ui, |ui| {
+                                                            for r in ["720p", "1080p", "2160p"] {
+                                                                ui.selectable_value(&mut self.data.settings.minimum_resolution, r.into(), r);
+                                                            }
+                                                        });
+                                                    if self.data.settings.minimum_resolution != prev_min {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                                cols[1].vertical(|ui| {
+                                                    field_label(ui, "Movie Preferred Resolution");
+                                                    let prev_m = self.data.settings.default_movie_resolution.clone();
+                                                    egui::ComboBox::from_id_salt("mov_pref")
+                                                        .width(180.0)
+                                                        .selected_text(&self.data.settings.default_movie_resolution)
+                                                        .show_ui(ui, |ui| {
+                                                            for r in ["720p", "1080p", "2160p"] {
+                                                                ui.selectable_value(&mut self.data.settings.default_movie_resolution, r.into(), r);
+                                                            }
+                                                        });
+                                                    if self.data.settings.default_movie_resolution != prev_m {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                    ui.add_space(10.0);
+                                                    field_label(ui, "Movie Minimum Resolution");
+                                                    let prev_mm = self.data.settings.minimum_movie_resolution.clone();
+                                                    egui::ComboBox::from_id_salt("mov_min")
+                                                        .width(180.0)
+                                                        .selected_text(&self.data.settings.minimum_movie_resolution)
+                                                        .show_ui(ui, |ui| {
+                                                            for r in ["720p", "1080p", "2160p"] {
+                                                                ui.selectable_value(&mut self.data.settings.minimum_movie_resolution, r.into(), r);
+                                                            }
+                                                        });
+                                                    if self.data.settings.minimum_movie_resolution != prev_mm {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                            });
+                                        },
+                                    );
+
+                                    section_card(
+                                        ui,
+                                        "Minimum File Sizes & Seeders",
+                                        Some("Checked BEFORE downloading (at 0% torrent metadata) and verified after completion. Set 0 to disable a floor."),
+                                        None,
+                                        |ui| {
+                                            field_label(ui, "TV Shows Minimum Size (MB)");
+                                            ui.columns(3, |cols| {
+                                                cols[0].horizontal(|ui| {
+                                                    ui.label(text_dim("720p", 12.5));
+                                                    if num_edit_u64(ui, "tv_mb_720", &mut self.data.settings.min_size_mb_tv_720p, 0, 100_000, 84.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                    ui.label(text_muted("MB", 11.5));
+                                                });
+                                                cols[1].horizontal(|ui| {
+                                                    ui.label(text_dim("1080p", 12.5));
+                                                    if num_edit_u64(ui, "tv_mb_1080", &mut self.data.settings.min_size_mb_tv_1080p, 0, 100_000, 84.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                    ui.label(text_muted("MB", 11.5));
+                                                });
+                                                cols[2].horizontal(|ui| {
+                                                    ui.label(text_dim("2160p", 12.5));
+                                                    if num_edit_u64(ui, "tv_mb_2160", &mut self.data.settings.min_size_mb_tv_2160p, 0, 200_000, 84.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                    ui.label(text_muted("MB", 11.5));
+                                                });
+                                            });
+                                            ui.add_space(10.0);
+                                            field_label(ui, "Movies Minimum Size (MB)");
+                                            ui.columns(3, |cols| {
+                                                cols[0].horizontal(|ui| {
+                                                    ui.label(text_dim("720p", 12.5));
+                                                    if num_edit_u64(ui, "mov_mb_720", &mut self.data.settings.min_size_mb_movie_720p, 0, 100_000, 84.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                    ui.label(text_muted("MB", 11.5));
+                                                });
+                                                cols[1].horizontal(|ui| {
+                                                    ui.label(text_dim("1080p", 12.5));
+                                                    if num_edit_u64(ui, "mov_mb_1080", &mut self.data.settings.min_size_mb_movie_1080p, 0, 100_000, 84.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                    ui.label(text_muted("MB", 11.5));
+                                                });
+                                                cols[2].horizontal(|ui| {
+                                                    ui.label(text_dim("2160p", 12.5));
+                                                    if num_edit_u64(ui, "mov_mb_2160", &mut self.data.settings.min_size_mb_movie_2160p, 0, 200_000, 84.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                    ui.label(text_muted("MB", 11.5));
+                                                });
+                                            });
+                                            ui.add_space(10.0);
+                                            divider(ui);
+                                            ui.add_space(6.0);
+                                            setting_row(
+                                                ui,
+                                                "Minimum seeders",
+                                                Some("Auto-hunt skips torrents with fewer seeders than this threshold (default 8)."),
+                                                |ui| {
+                                                    if num_edit_u64(ui, "min_seeders", &mut self.data.settings.min_seeders, 0, 500, 84.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    );
+
+                                    section_card(
+                                        ui,
+                                        "Release Blocklists",
+                                        Some("One word or phrase per line. Any matching torrent is hidden from search results and skipped during auto-hunt."),
+                                        None,
+                                        |ui| {
+                                            ui.columns(2, |cols| {
+                                                cols[0].vertical(|ui| {
+                                                    field_label(ui, "Remove from TV results");
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::multiline(&mut self.data.settings.torrent_block_tv)
+                                                                .desired_rows(5)
+                                                                .margin(egui::Margin::symmetric(10.0, 8.0))
+                                                                .desired_width(f32::INFINITY)
+                                                                .hint_text("SYNCOPY\npre\nmulti\nAudio Description"),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                                cols[1].vertical(|ui| {
+                                                    field_label(ui, "Remove from Movie results");
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::multiline(&mut self.data.settings.torrent_block_movies)
+                                                                .desired_rows(5)
+                                                                .margin(egui::Margin::symmetric(10.0, 8.0))
+                                                                .desired_width(f32::INFINITY)
+                                                                .hint_text("cam\ncamrip\nlatino\npre\nmulti"),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                            });
+                                        },
+                                    );
                                 }
-                                self.settings_dirty = true;
-                            }
-                        }
-                    });
-                    field_label(ui, "Process / staging folder (optional)");
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 96.0).max(160.0);
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.data.settings.process_folder)
-                                    .hint_text("Download, verify, rename, then move to library")
-                                    .margin(egui::Margin::symmetric(10.0, 6.5))
-                                    .desired_width(w),
-                            )
-                            .changed()
-                        {
-                            self.settings_dirty = true;
-                        }
-                        if soft_btn(ui, "Browse…").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                self.data.settings.process_folder =
-                                    dir.to_string_lossy().to_string();
-                                self.settings_dirty = true;
-                            }
-                        }
-                    });
-                },
-            );
 
-            ui.add_space(10.0);
+                                // ---------------------------------------------------
+                                // 3. DOWNLOADS, AUTO-HUNT & STARTUP
+                                // ---------------------------------------------------
+                                SettingsSection::Downloads => {
+                                    section_card(
+                                        ui,
+                                        "Episode Checks & Auto-Download",
+                                        Some("Controls how Nightfeed periodically checks for newly aired episodes and hunts missing or upgradeable releases."),
+                                        None,
+                                        |ui| {
+                                            if setting_toggle_row(
+                                                ui,
+                                                "Auto-download new & missing episodes",
+                                                Some("Automatically searches preferred resolution and queues healthy releases after refreshes."),
+                                                &mut self.data.settings.auto_download_enabled,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(6.0);
+                                            divider(ui);
+                                            ui.add_space(6.0);
+                                            setting_row(
+                                                ui,
+                                                "Episode check interval (minutes)",
+                                                Some("Set 0 to disable automatic background checks (manual Refresh always works)."),
+                                                |ui| {
+                                                    if num_edit_u64(ui, "refresh_int", &mut self.data.settings.refresh_interval_minutes, 0, 1440, 90.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                },
+                                            );
+                                            ui.add_space(6.0);
+                                            setting_row(
+                                                ui,
+                                                "Delay between auto-downloads (minutes)",
+                                                Some("Optional pause between starting each queued episode (0 = minimal delay)."),
+                                                |ui| {
+                                                    if num_edit_u64(ui, "auto_dl_delay", &mut self.data.settings.auto_download_delay_minutes, 0, 120, 90.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    );
 
-            // 4. Quality, Minimum File Sizes, Speed Limits & Blocklists
-            collapsible_section(
-                ui,
-                "sec_quality",
-                "QUALITY, MINIMUM FILE SIZES & SPEED LIMITS",
-                true,
-                None,
-                |ui| {
-                    ui.columns(2, |cols| {
-                        cols[0].vertical(|ui| {
-                            field_label(ui, "TV preferred resolution");
-                            let prev = self.data.settings.default_resolution.clone();
-                            egui::ComboBox::from_id_salt("tv_pref")
-                                .width(180.0)
-                                .selected_text(&self.data.settings.default_resolution)
-                                .show_ui(ui, |ui| {
-                                    for r in ["720p", "1080p", "2160p"] {
-                                        ui.selectable_value(
-                                            &mut self.data.settings.default_resolution,
-                                            r.into(),
-                                            r,
-                                        );
-                                    }
-                                });
-                            if self.data.settings.default_resolution != prev {
-                                self.settings_dirty = true;
-                            }
-                            ui.add_space(6.0);
-                            field_label(ui, "TV minimum size MB (720p / 1080p / 2160p)");
-                            ui.horizontal(|ui| {
-                                if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_tv_720p).speed(10).suffix(" MB")).changed() {
-                                    self.settings_dirty = true;
+                                    section_card(
+                                        ui,
+                                        "Torrent Engine Limits (Native Rust librqbit)",
+                                        Some("Connection limits and bandwidth caps for built-in BitTorrent downloads."),
+                                        None,
+                                        |ui| {
+                                            setting_row(
+                                                ui,
+                                                "Max peer connections",
+                                                Some("Maximum simultaneous peer connections per session (default 55–80)."),
+                                                |ui| {
+                                                    if num_edit_u64(ui, "max_conn", &mut self.data.settings.max_connections, 10, 500, 90.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                },
+                                            );
+                                            ui.add_space(6.0);
+                                            setting_row(
+                                                ui,
+                                                "Max download speed (KiB/s)",
+                                                Some("0 = unlimited."),
+                                                |ui| {
+                                                    if num_edit_u64(ui, "dl_cap", &mut self.data.settings.max_download_speed_kbps, 0, 1_000_000, 90.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                },
+                                            );
+                                            ui.add_space(6.0);
+                                            setting_row(
+                                                ui,
+                                                "Max upload speed (KiB/s)",
+                                                Some("0 = unlimited."),
+                                                |ui| {
+                                                    if num_edit_u64(ui, "ul_cap", &mut self.data.settings.max_upload_speed_kbps, 0, 1_000_000, 90.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    );
+
+                                    section_card(
+                                        ui,
+                                        "Windows Startup & Recovery",
+                                        Some("Preferences shared with the Electron Stable build."),
+                                        None,
+                                        |ui| {
+                                            if setting_toggle_row(
+                                                ui,
+                                                "Launch on Windows startup",
+                                                Some("Start Nightfeed automatically when you sign into Windows."),
+                                                &mut self.data.settings.launch_on_startup,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(6.0);
+                                            if setting_toggle_row(
+                                                ui,
+                                                "Restart Nightfeed if it crashes",
+                                                Some("Keeps the Windows Task Scheduler watchdog setting synced with Electron."),
+                                                &mut self.data.settings.restart_on_crash,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                        },
+                                    );
                                 }
-                                if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_tv_1080p).speed(10).suffix(" MB")).changed() {
-                                    self.settings_dirty = true;
+
+                                // ---------------------------------------------------
+                                // 4. TORRENT INDEXERS (All 24 Electron General + Anime cards!)
+                                // ---------------------------------------------------
+                                SettingsSection::Indexers => {
+                                    let enabled_cnt = {
+                                        let src = &self.data.settings.torrent_sources;
+                                        [
+                                            src.apibay, src.knaben, src.yourbittorrent, src.torrentfunk,
+                                            src.torrentz, src.torrentscsv, src.eztv, src.yts,
+                                            src.therarbg, src.torrentdownloads, src.solidtorrents,
+                                            src.torrentdownload, src.tpbmirror, src.limetorrents,
+                                            src.jackett, src.nyaa, src.tokyotosho, src.animetosho,
+                                            src.bangumi, src.mikan, src.dmhy, src.acgnx,
+                                            src.subsplease, src.sukebei,
+                                        ]
+                                        .into_iter()
+                                        .filter(|b| *b)
+                                        .count()
+                                    };
+                                    let cnt_lbl = format!("{} enabled", enabled_cnt);
+
+                                    section_card(
+                                        ui,
+                                        "General Torrent Indexers",
+                                        Some("Queried in parallel, merged by infohash, and ranked by preferred resolution first, then seeders."),
+                                        Some((&cnt_lbl, "gold")),
+                                        |ui| {
+                                            let gen_rows: [(&str, &str, bool); 15] = {
+                                                let src = &self.data.settings.torrent_sources;
+                                                [
+                                                    ("Apibay", "Pirate Bay JSON API", src.apibay),
+                                                    ("Knaben", "Meta-search JSON API", src.knaben),
+                                                    ("YourBittorrent", "Public search JSON", src.yourbittorrent),
+                                                    ("TorrentFunk", "Public search JSON", src.torrentfunk),
+                                                    ("Torrentz", "Search RSS with info hashes", src.torrentz),
+                                                    ("Torrents.csv", "Open dump search API", src.torrentscsv),
+                                                    ("EZTV", "TV releases via IMDb ID", src.eztv),
+                                                    ("YTS", "YIFY Movies JSON API", src.yts),
+                                                    ("TheRarBG", "Public JSON + TGX mirrors", src.therarbg),
+                                                    ("TorrentDownloads", "Public search RSS", src.torrentdownloads),
+                                                    ("SolidTorrents", "BitSearch JSON API", src.solidtorrents),
+                                                    ("TorrentDownload.info", "Public search RSS", src.torrentdownload),
+                                                    ("TPB Mirror", "Pirate Bay HTML mirrors", src.tpbmirror),
+                                                    ("LimeTorrents", "Public RSS + magnets", src.limetorrents),
+                                                    ("Jackett", "Self-hosted Torznab (optional)", src.jackett),
+                                                ]
+                                            };
+                                            let mut toggled: Option<usize> = None;
+                                            for pair in (0..gen_rows.len()).step_by(2) {
+                                                ui.columns(2, |cols| {
+                                                    let (l0, h0, mut v0) = gen_rows[pair];
+                                                    if indexer_card(&mut cols[0], &mut v0, l0, h0) {
+                                                        toggled = Some(pair);
+                                                    }
+                                                    if pair + 1 < gen_rows.len() {
+                                                        let (l1, h1, mut v1) = gen_rows[pair + 1];
+                                                        if indexer_card(&mut cols[1], &mut v1, l1, h1) {
+                                                            toggled = Some(pair + 1);
+                                                        }
+                                                    }
+                                                });
+                                                ui.add_space(4.0);
+                                            }
+                                            if let Some(idx) = toggled {
+                                                let s = &mut self.data.settings.torrent_sources;
+                                                match idx {
+                                                    0 => s.apibay = !s.apibay,
+                                                    1 => s.knaben = !s.knaben,
+                                                    2 => s.yourbittorrent = !s.yourbittorrent,
+                                                    3 => s.torrentfunk = !s.torrentfunk,
+                                                    4 => s.torrentz = !s.torrentz,
+                                                    5 => s.torrentscsv = !s.torrentscsv,
+                                                    6 => s.eztv = !s.eztv,
+                                                    7 => s.yts = !s.yts,
+                                                    8 => s.therarbg = !s.therarbg,
+                                                    9 => s.torrentdownloads = !s.torrentdownloads,
+                                                    10 => s.solidtorrents = !s.solidtorrents,
+                                                    11 => s.torrentdownload = !s.torrentdownload,
+                                                    12 => s.tpbmirror = !s.tpbmirror,
+                                                    13 => s.limetorrents = !s.limetorrents,
+                                                    14 => s.jackett = !s.jackett,
+                                                    _ => {}
+                                                }
+                                                self.settings_dirty = true;
+                                            }
+
+                                            if self.data.settings.torrent_sources.jackett {
+                                                ui.add_space(8.0);
+                                                divider(ui);
+                                                ui.add_space(8.0);
+                                                ui.columns(2, |cols| {
+                                                    cols[0].vertical(|ui| {
+                                                        field_label(ui, "Jackett URL");
+                                                        if ui
+                                                            .add(input_singleline(
+                                                                &mut self.data.settings.jackett_url,
+                                                                "http://127.0.0.1:9117",
+                                                                f32::INFINITY,
+                                                            ))
+                                                            .changed()
+                                                        {
+                                                            self.settings_dirty = true;
+                                                        }
+                                                    });
+                                                    cols[1].vertical(|ui| {
+                                                        field_label(ui, "Jackett API Key");
+                                                        if ui
+                                                            .add(
+                                                                egui::TextEdit::singleline(
+                                                                    &mut self.data.settings.jackett_api_key,
+                                                                )
+                                                                .password(true)
+                                                                .margin(egui::Margin::symmetric(10.0, 7.0))
+                                                                .desired_width(f32::INFINITY),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            self.settings_dirty = true;
+                                                        }
+                                                    });
+                                                });
+                                            }
+                                        },
+                                    );
+
+                                    section_card(
+                                        ui,
+                                        "Anime Torrent Indexers",
+                                        Some("Optional anime-focused sources searched in parallel when enabled."),
+                                        None,
+                                        |ui| {
+                                            let s = &self.data.settings.torrent_sources;
+                                            let anime_rows: [(&str, &str, bool); 9] = [
+                                                ("Nyaa", "Anime / raw RSS", s.nyaa),
+                                                ("Tokyo Toshokan", "Anime RSS + magnets", s.tokyotosho),
+                                                ("AnimeTosho", "Anime JSON feed", s.animetosho),
+                                                ("Bangumi.moe", "Anime JSON", s.bangumi),
+                                                ("Mikan", "Anime RSS", s.mikan),
+                                                ("DMHY", "Anime RSS", s.dmhy),
+                                                ("ACGNX", "Anime RSS", s.acgnx),
+                                                ("SubsPlease", "Anime JSON", s.subsplease),
+                                                ("Sukebei", "Nyaa NSFW", s.sukebei),
+                                            ];
+                                            let mut toggled: Option<usize> = None;
+                                            for pair in (0..anime_rows.len()).step_by(2) {
+                                                ui.columns(2, |cols| {
+                                                    let (l0, h0, mut v0) = anime_rows[pair];
+                                                    if indexer_card(&mut cols[0], &mut v0, l0, h0) {
+                                                        toggled = Some(pair);
+                                                    }
+                                                    if pair + 1 < anime_rows.len() {
+                                                        let (l1, h1, mut v1) = anime_rows[pair + 1];
+                                                        if indexer_card(&mut cols[1], &mut v1, l1, h1) {
+                                                            toggled = Some(pair + 1);
+                                                        }
+                                                    }
+                                                });
+                                                ui.add_space(4.0);
+                                            }
+                                            if let Some(idx) = toggled {
+                                                let s = &mut self.data.settings.torrent_sources;
+                                                match idx {
+                                                    0 => s.nyaa = !s.nyaa,
+                                                    1 => s.tokyotosho = !s.tokyotosho,
+                                                    2 => s.animetosho = !s.animetosho,
+                                                    3 => s.bangumi = !s.bangumi,
+                                                    4 => s.mikan = !s.mikan,
+                                                    5 => s.dmhy = !s.dmhy,
+                                                    6 => s.acgnx = !s.acgnx,
+                                                    7 => s.subsplease = !s.subsplease,
+                                                    8 => s.sukebei = !s.sukebei,
+                                                    _ => {}
+                                                }
+                                                self.settings_dirty = true;
+                                            }
+                                        },
+                                    );
                                 }
-                                if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_tv_2160p).speed(25).suffix(" MB")).changed() {
-                                    self.settings_dirty = true;
+
+                                // ---------------------------------------------------
+                                // 5. VPN (OPENVPN TORRENT-ONLY SPLIT TUNNEL + UPDATER)
+                                // ---------------------------------------------------
+                                SettingsSection::Vpn => {
+                                    let vpn_pill: (String, &str) = match vpn_st.state {
+                                        VpnConnectionState::Connected => (
+                                            vpn_st
+                                                .bind_address
+                                                .clone()
+                                                .unwrap_or_else(|| "Connected".into()),
+                                            "connected",
+                                        ),
+                                        VpnConnectionState::Connecting => ("Connecting…".into(), "gold"),
+                                        VpnConnectionState::Error => ("Error".into(), "error"),
+                                        VpnConnectionState::Disconnected => {
+                                            if vpn_st.kill_switch {
+                                                ("Kill switch ON".into(), "error")
+                                            } else {
+                                                ("Disconnected".into(), "ignored")
+                                            }
+                                        }
+                                    };
+                                    section_card(
+                                        ui,
+                                        "OpenVPN Split Tunnel",
+                                        Some("Only BitTorrent sockets bind to the VPN adapter. Plex, Live TV, and normal browsing stay on your ISP connection."),
+                                        Some((vpn_pill.0.as_str(), vpn_pill.1)),
+                                        |ui| {
+                                            ui.label(text_semibold(&vpn_st.message, 13.5));
+                                            if let Some(ref err) = vpn_st.last_error {
+                                                ui.label(RichText::new(err).size(12.0).color(WARN_RED));
+                                            }
+                                            ui.add_space(6.0);
+                                            if setting_toggle_row(
+                                                ui,
+                                                "Enable OpenVPN auto-connect on launch",
+                                                Some("Automatically connects using your imported .ovpn profile when Nightfeed starts."),
+                                                &mut self.data.settings.vpn_enabled,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(6.0);
+                                            if setting_toggle_row(
+                                                ui,
+                                                "Kill switch: require VPN for all torrents",
+                                                Some("Blocks starting/resuming torrents and pauses active downloads immediately if the VPN disconnects."),
+                                                &mut self.data.settings.vpn_require_for_torrents,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(8.0);
+                                            divider(ui);
+                                            ui.add_space(8.0);
+                                            field_label(ui, ".ovpn Profile");
+                                            ui.horizontal(|ui| {
+                                                Frame::none()
+                                                    .fill(BG_INPUT)
+                                                    .rounding(Rounding::same(6.0))
+                                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                                    .inner_margin(egui::Margin::symmetric(10.0, 6.5))
+                                                    .show(ui, |ui| {
+                                                        ui.label(text_mono(
+                                                            vpn_st
+                                                                .config_name
+                                                                .as_deref()
+                                                                .unwrap_or("No .ovpn profile imported"),
+                                                            12.0,
+                                                            if vpn_st.config_name.is_some() {
+                                                                TEXT_PRIMARY
+                                                            } else {
+                                                                TEXT_MUTED
+                                                            },
+                                                        ));
+                                                    });
+                                                if soft_btn(ui, "Import .ovpn…").clicked() {
+                                                    do_import_ovpn = true;
+                                                }
+                                            });
+                                            ui.add_space(8.0);
+                                            ui.columns(2, |cols| {
+                                                cols[0].vertical(|ui| {
+                                                    field_label(ui, "VPN Username (optional)");
+                                                    if ui
+                                                        .add(input_singleline(
+                                                            &mut self.data.settings.vpn_username,
+                                                            "Username",
+                                                            f32::INFINITY,
+                                                        ))
+                                                        .changed()
+                                                    {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                                cols[1].vertical(|ui| {
+                                                    field_label(ui, "VPN Password (optional, never logged)");
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.data.settings.vpn_password,
+                                                            )
+                                                            .password(true)
+                                                            .margin(egui::Margin::symmetric(10.0, 7.0))
+                                                            .desired_width(f32::INFINITY),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(10.0);
+                                            ui.horizontal(|ui| {
+                                                if vpn_st.state == VpnConnectionState::Connected
+                                                    || vpn_st.state == VpnConnectionState::Connecting
+                                                {
+                                                    if danger_btn(ui, "Disconnect VPN").clicked() {
+                                                        do_disconnect_ovpn = true;
+                                                    }
+                                                } else if primary_btn(ui, "Connect VPN").clicked() {
+                                                    do_connect_ovpn = true;
+                                                }
+                                                if soft_btn(ui, "Re-detect OpenVPN").clicked() {
+                                                    do_redetect_ovpn = true;
+                                                }
+                                            });
+                                        },
+                                    );
+
+                                    let ovpn_summary =
+                                        match (&vpn_st.openvpn_version, &vpn_st.openvpn_path) {
+                                            (Some(v), Some(p)) => format!("v{} ({})", v, p),
+                                            (None, Some(p)) => p.clone(),
+                                            _ => "Not installed on this PC".into(),
+                                        };
+                                    let ovpn_badge = if self.ovpn_available.is_some() {
+                                        Some(("Update available", "gold"))
+                                    } else if vpn_st.openvpn_found {
+                                        Some(("Installed", "online"))
+                                    } else {
+                                        Some(("Missing", "error"))
+                                    };
+                                    section_card(
+                                        ui,
+                                        "OpenVPN Community Client & Updates",
+                                        Some("Checks openvpn.net for the latest official Windows MSI release and lets you download and install on demand."),
+                                        ovpn_badge,
+                                        |ui| {
+                                            field_label(ui, "Detected installation");
+                                            ui.label(text_mono(&ovpn_summary, 12.0, TEXT_PRIMARY));
+                                            ui.add_space(6.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.ovpn_checking && !self.ovpn_downloading,
+                                                        egui::Button::new(if self.ovpn_checking {
+                                                            "Checking OpenVPN…"
+                                                        } else {
+                                                            "Check OpenVPN update"
+                                                        })
+                                                        .rounding(Rounding::same(7.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    do_check_ovpn = true;
+                                                }
+                                                if let Some(ref info) = self.ovpn_available {
+                                                    if self.ovpn_installer_path.is_none() {
+                                                        let label = match self.ovpn_progress {
+                                                            Some(p) if self.ovpn_downloading => {
+                                                                format!("Downloading… {}%", p)
+                                                            }
+                                                            _ => format!(
+                                                                "Download OpenVPN v{}",
+                                                                info.version
+                                                            ),
+                                                        };
+                                                        if ui
+                                                            .add_enabled(
+                                                                !self.ovpn_downloading,
+                                                                egui::Button::new(label)
+                                                                    .rounding(Rounding::same(7.0)),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            do_download_ovpn = true;
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(ref msi) = self.ovpn_installer_path {
+                                                    let ver_lbl = self
+                                                        .ovpn_available
+                                                        .as_ref()
+                                                        .map(|i| {
+                                                            format!("Install OpenVPN v{}", i.version)
+                                                        })
+                                                        .unwrap_or_else(|| "Install OpenVPN".into());
+                                                    if primary_btn(ui, &ver_lbl).clicked() {
+                                                        do_install_ovpn = Some(msi.clone());
+                                                    }
+                                                }
+                                            });
+                                            if let Some(ref msg) = self.ovpn_message {
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new(msg).size(12.0).color(
+                                                        if self.ovpn_error.is_some() {
+                                                            WARN_RED
+                                                        } else if self.ovpn_available.is_some() {
+                                                            GOLD
+                                                        } else {
+                                                            OK_GREEN
+                                                        },
+                                                    ),
+                                                );
+                                            }
+                                        },
+                                    );
                                 }
-                            });
-                        });
-                        cols[1].vertical(|ui| {
-                            field_label(ui, "Movie preferred resolution");
-                            let prev_m = self.data.settings.default_movie_resolution.clone();
-                            egui::ComboBox::from_id_salt("mov_pref")
-                                .width(180.0)
-                                .selected_text(&self.data.settings.default_movie_resolution)
-                                .show_ui(ui, |ui| {
-                                    for r in ["720p", "1080p", "2160p"] {
-                                        ui.selectable_value(
-                                            &mut self.data.settings.default_movie_resolution,
-                                            r.into(),
-                                            r,
-                                        );
-                                    }
-                                });
-                            if self.data.settings.default_movie_resolution != prev_m {
-                                self.settings_dirty = true;
-                            }
-                            ui.add_space(6.0);
-                            field_label(ui, "Movie minimum size MB (720p / 1080p / 2160p)");
-                            ui.horizontal(|ui| {
-                                if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_movie_720p).speed(25).suffix(" MB")).changed() {
-                                    self.settings_dirty = true;
+
+                                // ---------------------------------------------------
+                                // 6. LIVE TV (PLEX HDHOMERUN SERVER SETTINGS)
+                                // ---------------------------------------------------
+                                SettingsSection::LiveTv => {
+                                    let ltv_pill = if ltv_st.listening {
+                                        ("Online", "online")
+                                    } else if ltv_st.enabled {
+                                        ("Bind error", "error")
+                                    } else {
+                                        ("Off", "ignored")
+                                    };
+                                    section_card(
+                                        ui,
+                                        "Live TV Tuner Server (Plex HDHomeRun)",
+                                        Some("Emulates an HDHomeRun network tuner so Plex Live TV & DVR can play IPTV and Custom Library Channels. Source & lineup management live on the Live TV tab."),
+                                        Some(ltv_pill),
+                                        |ui| {
+                                            if setting_toggle_row(
+                                                ui,
+                                                "Enable Live TV tuner for Plex",
+                                                Some("Plex Pass required. Streams always stay on your ISP path, never the torrent VPN."),
+                                                &mut self.data.settings.live_tv_enabled,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(8.0);
+                                            divider(ui);
+                                            ui.add_space(8.0);
+                                            ui.columns(3, |cols| {
+                                                cols[0].vertical(|ui| {
+                                                    field_label(ui, "Listen Interface");
+                                                    let prev_b = self.data.settings.live_tv_bind.clone();
+                                                    egui::ComboBox::from_id_salt("ltv_bind")
+                                                        .width(190.0)
+                                                        .selected_text(if self.data.settings.live_tv_bind == "localhost" {
+                                                            "This PC only (127.0.0.1)"
+                                                        } else {
+                                                            "LAN (0.0.0.0)"
+                                                        })
+                                                        .show_ui(ui, |ui| {
+                                                            ui.selectable_value(&mut self.data.settings.live_tv_bind, "lan".into(), "LAN (0.0.0.0)");
+                                                            ui.selectable_value(&mut self.data.settings.live_tv_bind, "localhost".into(), "This PC only (127.0.0.1)");
+                                                        });
+                                                    if self.data.settings.live_tv_bind != prev_b {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                                cols[1].vertical(|ui| {
+                                                    field_label(ui, "Port");
+                                                    if num_edit_u16(ui, "ltv_port", &mut self.data.settings.live_tv_port, 1024, 65535, 110.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                                cols[2].vertical(|ui| {
+                                                    field_label(ui, "Tuners (Simultaneous)");
+                                                    if num_edit_usize(ui, "ltv_tuners", &mut self.data.settings.live_tv_tuners, 1, 16, 110.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(8.0);
+                                            ui.columns(2, |cols| {
+                                                cols[0].vertical(|ui| {
+                                                    field_label(ui, "Stream Buffer Mode");
+                                                    let prev_m = self.data.settings.live_tv_buffer_mode.clone();
+                                                    egui::ComboBox::from_id_salt("ltv_buf")
+                                                        .width(220.0)
+                                                        .selected_text(match self.data.settings.live_tv_buffer_mode.as_str() {
+                                                            "off" => "Off (direct proxy)",
+                                                            "ffmpeg" => "FFmpeg remux",
+                                                            _ => "Memory buffer",
+                                                        })
+                                                        .show_ui(ui, |ui| {
+                                                            ui.selectable_value(&mut self.data.settings.live_tv_buffer_mode, "memory".into(), "Memory buffer");
+                                                            ui.selectable_value(&mut self.data.settings.live_tv_buffer_mode, "ffmpeg".into(), "FFmpeg remux");
+                                                            ui.selectable_value(&mut self.data.settings.live_tv_buffer_mode, "off".into(), "Off (direct proxy)");
+                                                        });
+                                                    if self.data.settings.live_tv_buffer_mode != prev_m {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                                cols[1].vertical(|ui| {
+                                                    field_label(ui, "Buffer Size (KB)");
+                                                    if num_edit_u64(ui, "ltv_buf_kb", &mut self.data.settings.live_tv_buffer_kb, 64, 16384, 120.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(8.0);
+                                            field_label(ui, "FFmpeg Path (optional — auto-detected if blank)");
+                                            ui.horizontal(|ui| {
+                                                let w = (ui.available_width() - 116.0).max(160.0);
+                                                if ui
+                                                    .add(input_singleline(
+                                                        &mut self.data.settings.live_tv_ffmpeg_path,
+                                                        ltv_st
+                                                            .ffmpeg_path
+                                                            .as_deref()
+                                                            .unwrap_or("Auto-detect from PATH or C:\\ffmpeg"),
+                                                        w,
+                                                    ))
+                                                    .changed()
+                                                {
+                                                    self.settings_dirty = true;
+                                                }
+                                                if soft_btn(ui, "Browse…").clicked() {
+                                                    if let Some(p) = rfd::FileDialog::new()
+                                                        .add_filter("Executable", &["exe"])
+                                                        .pick_file()
+                                                    {
+                                                        self.data.settings.live_tv_ffmpeg_path =
+                                                            p.to_string_lossy().to_string();
+                                                        self.settings_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(10.0);
+                                            if soft_btn(ui, "Open Live TV & Channels →").clicked() {
+                                                self.tab = Tab::LiveTv;
+                                            }
+                                        },
+                                    );
+
+                                    section_card(
+                                        ui,
+                                        "Playlist Filtering & Fake EPG Defaults",
+                                        Some("Controls adult group filtering and fallback XMLTV schedules when a channel has no guide mapping."),
+                                        None,
+                                        |ui| {
+                                            if setting_toggle_row(
+                                                ui,
+                                                "Hide adult groups on playlist refresh",
+                                                Some("Filters out adult/18+/XXX categories automatically when pulling M3U or Xtream playlists."),
+                                                &mut self.data.settings.live_tv_hide_adult,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(6.0);
+                                            if setting_toggle_row(
+                                                ui,
+                                                "Generate fake EPG when guide mapping is missing",
+                                                Some("Emits repeating 'Live' blocks so Plex always lets you watch channels without an XMLTV entry."),
+                                                &mut self.data.settings.live_tv_fake_epg_missing,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(8.0);
+                                            ui.columns(2, |cols| {
+                                                cols[0].vertical(|ui| {
+                                                    field_label(ui, "Fake EPG Block Length (minutes)");
+                                                    let prev_min = self.data.settings.live_tv_fake_epg_minutes;
+                                                    egui::ComboBox::from_id_salt("ltv_fake_min")
+                                                        .width(140.0)
+                                                        .selected_text(format!("{} min", self.data.settings.live_tv_fake_epg_minutes))
+                                                        .show_ui(ui, |ui| {
+                                                            for m in [30_u32, 60, 120] {
+                                                                ui.selectable_value(
+                                                                    &mut self.data.settings.live_tv_fake_epg_minutes,
+                                                                    m,
+                                                                    format!("{} min", m),
+                                                                );
+                                                            }
+                                                        });
+                                                    if self.data.settings.live_tv_fake_epg_minutes != prev_min {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                                cols[1].vertical(|ui| {
+                                                    field_label(ui, "Fake EPG Days Ahead (1–7)");
+                                                    if num_edit_u32(ui, "ltv_fake_days", &mut self.data.settings.live_tv_fake_epg_days, 1, 7, 100.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                            });
+                                        },
+                                    );
                                 }
-                                if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_movie_1080p).speed(50).suffix(" MB")).changed() {
-                                    self.settings_dirty = true;
+
+                                // ---------------------------------------------------
+                                // 7. TELEGRAM BOT
+                                // ---------------------------------------------------
+                                SettingsSection::Telegram => {
+                                    let tg_pill = if tg_st.polling {
+                                        ("Polling active", "online")
+                                    } else if tg_st.enabled {
+                                        ("Check token", "error")
+                                    } else {
+                                        ("Off", "ignored")
+                                    };
+                                    section_card(
+                                        ui,
+                                        "Telegram Bot Integration",
+                                        Some("Approve requests, check status, and get download alerts directly in Telegram."),
+                                        Some(tg_pill),
+                                        |ui| {
+                                            if setting_toggle_row(
+                                                ui,
+                                                "Enable Telegram bot polling",
+                                                Some("Polls api.telegram.org in the background. Save to start or stop."),
+                                                &mut self.data.settings.telegram_enabled,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(8.0);
+                                            field_label(ui, "Bot Token (from @BotFather — never logged)");
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.data.settings.telegram_bot_token,
+                                                    )
+                                                    .password(true)
+                                                    .hint_text("123456:ABC-DEF…")
+                                                    .margin(egui::Margin::symmetric(10.0, 7.0))
+                                                    .desired_width(f32::INFINITY),
+                                                )
+                                                .changed()
+                                            {
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(8.0);
+                                            ui.columns(2, |cols| {
+                                                cols[0].vertical(|ui| {
+                                                    field_label(ui, "Admin Chat ID(s)");
+                                                    if ui
+                                                        .add(input_singleline(
+                                                            &mut self.data.settings.telegram_admin_chat_ids,
+                                                            "Comma-separated IDs (full commands + approvals)",
+                                                            f32::INFINITY,
+                                                        ))
+                                                        .changed()
+                                                    {
+                                                        self.data.settings.telegram_allowed_chat_ids =
+                                                            self.data.settings.telegram_admin_chat_ids.clone();
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                                cols[1].vertical(|ui| {
+                                                    field_label(ui, "Request-Only Chat ID(s)");
+                                                    if ui
+                                                        .add(input_singleline(
+                                                            &mut self.data.settings.telegram_request_chat_ids,
+                                                            "Comma-separated IDs (requests only)",
+                                                            f32::INFINITY,
+                                                        ))
+                                                        .changed()
+                                                    {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(8.0);
+                                            divider(ui);
+                                            ui.add_space(8.0);
+                                            if setting_toggle_row(
+                                                ui,
+                                                "Daily download briefing",
+                                                Some("Sends a 24-hour completion summary to admin chats once a day."),
+                                                &mut self.data.settings.telegram_daily_briefing,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                            if self.data.settings.telegram_daily_briefing {
+                                                ui.add_space(6.0);
+                                                setting_row(
+                                                    ui,
+                                                    "Briefing hour (0–23 local time)",
+                                                    None,
+                                                    |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            if num_edit_u8(
+                                                                ui,
+                                                                "tg_brief_hr",
+                                                                &mut self.data.settings.telegram_daily_briefing_hour,
+                                                                0,
+                                                                23,
+                                                                68.0,
+                                                            ) {
+                                                                self.settings_dirty = true;
+                                                            }
+                                                            ui.label(text_dim(":00", 12.5));
+                                                        });
+                                                    },
+                                                );
+                                            }
+                                            ui.add_space(10.0);
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.tg_testing,
+                                                        egui::Button::new(if self.tg_testing {
+                                                            "Sending…"
+                                                        } else {
+                                                            "Send test message"
+                                                        })
+                                                        .rounding(Rounding::same(7.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    do_test_tg = true;
+                                                }
+                                                ui.label(text_dim(
+                                                    format!(
+                                                        "Loaded: {} admin · {} request chat(s)",
+                                                        tg_st.admin_chat_id_count,
+                                                        tg_st.request_chat_id_count
+                                                    ),
+                                                    12.0,
+                                                ));
+                                            });
+                                            if let Some(ref err) = tg_st.last_error {
+                                                ui.label(RichText::new(err).size(12.0).color(WARN_RED));
+                                            }
+                                        },
+                                    );
                                 }
-                                if ui.add(egui::DragValue::new(&mut self.data.settings.min_size_mb_movie_2160p).speed(100).suffix(" MB")).changed() {
-                                    self.settings_dirty = true;
+
+                                // ---------------------------------------------------
+                                // 8. WEB REQUEST PORTAL
+                                // ---------------------------------------------------
+                                SettingsSection::WebPortal => {
+                                    let portal_pill = if portal_st.listening {
+                                        ("Listening", "online")
+                                    } else if portal_st.enabled {
+                                        ("Error", "error")
+                                    } else {
+                                        ("Off", "ignored")
+                                    };
+                                    section_card(
+                                        ui,
+                                        "Web Request Portal",
+                                        Some("Browser page for family/friends to request movies and TV shows ('/' public, '/admin' password protected)."),
+                                        Some(portal_pill),
+                                        |ui| {
+                                            if setting_toggle_row(
+                                                ui,
+                                                "Enable local web portal",
+                                                Some("Runs an embedded HTTP server compatible with Electron's scrypt admin password hash."),
+                                                &mut self.data.settings.web_portal_enabled,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(8.0);
+                                            ui.columns(2, |cols| {
+                                                cols[0].vertical(|ui| {
+                                                    field_label(ui, "Port");
+                                                    if num_edit_u16(ui, "portal_port", &mut self.data.settings.web_portal_port, 1024, 65535, 110.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                                cols[1].vertical(|ui| {
+                                                    field_label(ui, "Bind Address");
+                                                    let prev_b = self.data.settings.web_portal_bind.clone();
+                                                    egui::ComboBox::from_id_salt("portal_bind")
+                                                        .width(200.0)
+                                                        .selected_text(if self.data.settings.web_portal_bind == "lan" {
+                                                            "LAN (0.0.0.0)"
+                                                        } else {
+                                                            "Localhost only (127.0.0.1)"
+                                                        })
+                                                        .show_ui(ui, |ui| {
+                                                            ui.selectable_value(&mut self.data.settings.web_portal_bind, "localhost".into(), "Localhost only (127.0.0.1)");
+                                                            ui.selectable_value(&mut self.data.settings.web_portal_bind, "lan".into(), "LAN (0.0.0.0)");
+                                                        });
+                                                    if self.data.settings.web_portal_bind != prev_b {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(8.0);
+                                            field_label(ui, "Admin Password (stored as scrypt hash)");
+                                            ui.horizontal(|ui| {
+                                                let w = (ui.available_width() - 134.0).max(160.0);
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.portal_new_password)
+                                                        .password(true)
+                                                        .margin(egui::Margin::symmetric(10.0, 7.0))
+                                                        .hint_text(if self.data.settings.web_portal_admin_password_hash.is_empty() {
+                                                            "Enter new admin password…"
+                                                        } else {
+                                                            "Password set — enter new password to change"
+                                                        })
+                                                        .desired_width(w),
+                                                );
+                                                if soft_btn(ui, "Set password").clicked() {
+                                                    do_set_portal_pw = true;
+                                                }
+                                            });
+                                            if !portal_st.urls.is_empty() {
+                                                ui.add_space(8.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for u in &portal_st.urls {
+                                                        if small_soft_btn(ui, &format!("Open {}", u)).clicked() {
+                                                            let _ = open::that(u);
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        },
+                                    );
                                 }
-                            });
-                        });
-                    });
 
-                    ui.columns(4, |cols| {
-                        cols[0].vertical(|ui| {
-                            field_label(ui, "Min seeders");
-                            if ui.add(egui::DragValue::new(&mut self.data.settings.min_seeders)).changed() {
-                                self.settings_dirty = true;
-                            }
-                        });
-                        cols[1].vertical(|ui| {
-                            field_label(ui, "Max connections");
-                            if ui.add(egui::DragValue::new(&mut self.data.settings.max_connections).range(10..=120)).changed() {
-                                self.settings_dirty = true;
-                            }
-                        });
-                        cols[2].vertical(|ui| {
-                            field_label(ui, "DL cap KB/s (0=∞)");
-                            if ui.add(egui::DragValue::new(&mut self.data.settings.max_download_speed_kbps).speed(50)).changed() {
-                                self.settings_dirty = true;
-                            }
-                        });
-                        cols[3].vertical(|ui| {
-                            field_label(ui, "UL cap KB/s (0=∞)");
-                            if ui.add(egui::DragValue::new(&mut self.data.settings.max_upload_speed_kbps).speed(50)).changed() {
-                                self.settings_dirty = true;
-                            }
-                        });
-                    });
+                                // ---------------------------------------------------
+                                // 9. FTP AUTO-UPLOAD
+                                // ---------------------------------------------------
+                                SettingsSection::Ftp => {
+                                    let ftp_pill = if self.data.settings.ftp_enabled {
+                                        ("Enabled", "online")
+                                    } else {
+                                        ("Off", "ignored")
+                                    };
+                                    section_card(
+                                        ui,
+                                        "FTP Auto-Upload",
+                                        Some("Automatically uploads a copy of finished, verified videos to a remote FTP server."),
+                                        Some(ftp_pill),
+                                        |ui| {
+                                            if setting_toggle_row(
+                                                ui,
+                                                "Upload finished downloads via FTP",
+                                                Some("Local library files are always kept even if an FTP upload fails."),
+                                                &mut self.data.settings.ftp_enabled,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(8.0);
+                                            ui.columns(2, |cols| {
+                                                cols[0].vertical(|ui| {
+                                                    field_label(ui, "FTP Host");
+                                                    if ui
+                                                        .add(input_singleline(
+                                                            &mut self.data.settings.ftp_host,
+                                                            "ftp.example.com",
+                                                            f32::INFINITY,
+                                                        ))
+                                                        .changed()
+                                                    {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                                cols[1].vertical(|ui| {
+                                                    field_label(ui, "Port");
+                                                    if num_edit_u16(ui, "ftp_port", &mut self.data.settings.ftp_port, 1, 65535, 110.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(8.0);
+                                            ui.columns(2, |cols| {
+                                                cols[0].vertical(|ui| {
+                                                    field_label(ui, "Username");
+                                                    if ui
+                                                        .add(input_singleline(
+                                                            &mut self.data.settings.ftp_user,
+                                                            "FTP username",
+                                                            f32::INFINITY,
+                                                        ))
+                                                        .changed()
+                                                    {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                                cols[1].vertical(|ui| {
+                                                    field_label(ui, "Password (never logged)");
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(&mut self.data.settings.ftp_password)
+                                                                .password(true)
+                                                                .margin(egui::Margin::symmetric(10.0, 7.0))
+                                                                .desired_width(f32::INFINITY),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(8.0);
+                                            field_label(ui, "Remote Base Path");
+                                            ui.horizontal(|ui| {
+                                                let w = (ui.available_width() - 122.0).max(160.0);
+                                                if ui
+                                                    .add(input_singleline(
+                                                        &mut self.data.settings.ftp_remote_base_path,
+                                                        "/media/nightfeed",
+                                                        w,
+                                                    ))
+                                                    .changed()
+                                                {
+                                                    self.settings_dirty = true;
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.ftp_testing,
+                                                        egui::Button::new(if self.ftp_testing {
+                                                            "Testing…"
+                                                        } else {
+                                                            "Test FTP"
+                                                        })
+                                                        .rounding(Rounding::same(7.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    do_test_ftp = true;
+                                                }
+                                            });
+                                        },
+                                    );
+                                }
 
-                    ui.columns(2, |cols| {
-                        cols[0].vertical(|ui| {
-                            field_label(ui, "TV blocklist (one phrase per line or comma)");
-                            if ui
-                                .add(
-                                    egui::TextEdit::multiline(&mut self.data.settings.torrent_block_tv)
-                                        .desired_rows(3)
-                                        .desired_width(f32::INFINITY)
-                                        .hint_text("e.g. cam\ntelesync\nhardcoded"),
-                                )
-                                .changed()
-                            {
-                                self.settings_dirty = true;
-                            }
-                        });
-                        cols[1].vertical(|ui| {
-                            field_label(ui, "Movie blocklist (one phrase per line or comma)");
-                            if ui
-                                .add(
-                                    egui::TextEdit::multiline(
-                                        &mut self.data.settings.torrent_block_movies,
-                                    )
-                                    .desired_rows(3)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("e.g. cam\ncamrip\nhdcam"),
-                                )
-                                .changed()
-                            {
-                                self.settings_dirty = true;
-                            }
-                        });
-                    });
-                },
-            );
+                                // ---------------------------------------------------
+                                // 10. AI AGENTS (MCP SERVER)
+                                // ---------------------------------------------------
+                                SettingsSection::Mcp => {
+                                    let mcp_pill = if mcp_st.running {
+                                        ("Running", "online")
+                                    } else if mcp_st.enabled {
+                                        ("Error", "error")
+                                    } else {
+                                        ("Off", "ignored")
+                                    };
+                                    section_card(
+                                        ui,
+                                        "MCP Server (AI Agent Control)",
+                                        Some("Localhost-only Model Context Protocol HTTP server allowing AI agents to search, add, and manage your library without accessing tokens or passwords."),
+                                        Some(mcp_pill),
+                                        |ui| {
+                                            if setting_toggle_row(
+                                                ui,
+                                                "Enable localhost MCP HTTP server",
+                                                Some("Listens on 127.0.0.1 only using Bearer token auth."),
+                                                &mut self.data.settings.mcp_enabled,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(8.0);
+                                            ui.columns(2, |cols| {
+                                                cols[0].vertical(|ui| {
+                                                    field_label(ui, "Port");
+                                                    if num_edit_u16(ui, "mcp_port", &mut self.data.settings.mcp_port, 1024, 65535, 110.0) {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                                cols[1].vertical(|ui| {
+                                                    field_label(ui, "Bearer Token");
+                                                    if ui
+                                                        .add(input_singleline(
+                                                            &mut self.data.settings.mcp_token,
+                                                            "Auto-generated bearer token",
+                                                            f32::INFINITY,
+                                                        ))
+                                                        .changed()
+                                                    {
+                                                        self.settings_dirty = true;
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(8.0);
+                                            ui.horizontal(|ui| {
+                                                if soft_btn(ui, "Copy agent config").clicked() {
+                                                    do_copy_mcp = true;
+                                                }
+                                                if soft_btn(ui, "Regenerate token").clicked() {
+                                                    do_regen_mcp = true;
+                                                }
+                                            });
+                                            if mcp_st.running {
+                                                ui.add_space(4.0);
+                                                ui.label(text_mono(
+                                                    format!("Endpoint: {}", mcp_st.url),
+                                                    11.5,
+                                                    TEXT_MUTED,
+                                                ));
+                                            }
+                                        },
+                                    );
+                                }
 
-            ui.add_space(10.0);
+                                // ---------------------------------------------------
+                                // 11. UPDATES, RELEASE CHANNEL, BACKUP & ABOUT
+                                // ---------------------------------------------------
+                                SettingsSection::UpdatesBackup => {
+                                    let upd_pill = if self.update_available.is_some() {
+                                        ("Update ready", "gold")
+                                    } else if self.data.settings.update_channel == "beta" {
+                                        ("Beta · Rust", "gold")
+                                    } else {
+                                        ("Stable · Electron", "info")
+                                    };
+                                    section_card(
+                                        ui,
+                                        "Updates & Release Channel",
+                                        Some("Switch freely between Stable (Electron) and Beta (Native Rust) — both share the exact same data folder."),
+                                        Some(upd_pill),
+                                        |ui| {
+                                            ui.columns(2, |cols| {
+                                                cols[0].vertical(|ui| {
+                                                    field_label(ui, "Running Version");
+                                                    ui.label(text_semibold(
+                                                        format!("v{} (Native Rust Beta)", APP_VERSION),
+                                                        14.5,
+                                                    ));
+                                                });
+                                                cols[1].vertical(|ui| {
+                                                    field_label(ui, "Release Channel");
+                                                    let prev = self.data.settings.update_channel.clone();
+                                                    egui::ComboBox::from_id_salt("update_channel")
+                                                        .width(240.0)
+                                                        .selected_text(if self.data.settings.update_channel == "stable" {
+                                                            "Stable (Electron)"
+                                                        } else {
+                                                            "Beta (Native Rust rewrite)"
+                                                        })
+                                                        .show_ui(ui, |ui| {
+                                                            ui.selectable_value(&mut self.data.settings.update_channel, "stable".into(), "Stable (Electron)");
+                                                            ui.selectable_value(&mut self.data.settings.update_channel, "beta".into(), "Beta (Native Rust rewrite)");
+                                                        });
+                                                    if self.data.settings.update_channel != prev {
+                                                        self.settings_dirty = true;
+                                                        self.update_available = None;
+                                                        self.update_installer_path = None;
+                                                        self.update_message = Some(
+                                                            "Channel changed — click Check for updates to switch builds".into(),
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(10.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.update_checking && !self.update_downloading,
+                                                        egui::Button::new(if self.update_checking {
+                                                            "Checking…"
+                                                        } else {
+                                                            "Check for updates"
+                                                        })
+                                                        .rounding(Rounding::same(7.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    do_check_updates = true;
+                                                }
+                                                if self.update_available.is_some()
+                                                    && self.update_installer_path.is_none()
+                                                {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.update_downloading,
+                                                            egui::Button::new(
+                                                                match self.update_progress {
+                                                                    Some(p) if self.update_downloading => {
+                                                                        format!("Downloading {}%", p)
+                                                                    }
+                                                                    _ => "Download installer".into(),
+                                                                },
+                                                            )
+                                                            .rounding(Rounding::same(7.0)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        do_download_update = true;
+                                                    }
+                                                }
+                                                if let Some(ref installer) = self.update_installer_path {
+                                                    if primary_btn(ui, "Restart & install").clicked() {
+                                                        do_install_update = Some(installer.clone());
+                                                    }
+                                                }
+                                            });
+                                            if let Some(ref msg) = self.update_message {
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new(msg).size(12.5).color(
+                                                        if self.update_error.is_some() {
+                                                            WARN_RED
+                                                        } else {
+                                                            TEXT_SECONDARY
+                                                        },
+                                                    ),
+                                                );
+                                            }
+                                        },
+                                    );
 
-            // 5. Torrent Indexers
-            collapsible_section(
-                ui,
-                "sec_indexers",
-                "TORRENT INDEXERS",
-                false,
-                None,
-                |ui| {
-                    let src = &mut self.data.settings.torrent_sources;
-                    ui.columns(3, |cols| {
-                        cols[0].vertical(|ui| {
-                            for (flag, name) in [
-                                (&mut src.apibay, "Apibay (TPB)"),
-                                (&mut src.knaben, "Knaben"),
-                                (&mut src.torrentscsv, "Torrents.csv"),
-                                (&mut src.eztv, "EZTV"),
-                            ] {
-                                if ui.checkbox(flag, name).changed() {
-                                    self.settings_dirty = true;
+                                    section_card(
+                                        ui,
+                                        "Backup & Restore",
+                                        Some("Exports or restores a full JSON snapshot of settings, TV shows, movies, episode overrides, and Live TV lineup."),
+                                        None,
+                                        |ui| {
+                                            field_label(ui, "Shared Store File");
+                                            ui.label(text_mono(
+                                                store::store_path().display().to_string(),
+                                                12.0,
+                                                TEXT_SECONDARY,
+                                            ));
+                                            ui.add_space(8.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                if soft_btn(ui, "Export backup JSON…").clicked() {
+                                                    do_export_backup = true;
+                                                }
+                                                if soft_btn(ui, "Import backup JSON…").clicked() {
+                                                    do_pick_import_backup = true;
+                                                }
+                                                if ghost_btn(ui, "Open data folder").clicked() {
+                                                    let _ = open::that(store::app_data_dir());
+                                                }
+                                            });
+                                            let pending_info = self.import_backup_pending.as_ref().map(|(path, preview)| {
+                                                (
+                                                    path.file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .unwrap_or("backup.json")
+                                                        .to_string(),
+                                                    preview.shows.len(),
+                                                    preview.movies.len(),
+                                                )
+                                            });
+                                            if let Some((fname, sc, mc)) = pending_info {
+                                                ui.add_space(10.0);
+                                                Frame::none()
+                                                    .fill(Color32::from_rgb(42, 21, 23))
+                                                    .rounding(Rounding::same(8.0))
+                                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(112, 46, 50)))
+                                                    .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "Replace ALL current Nightfeed data with {} ({} shows, {} movies)?",
+                                                                fname, sc, mc
+                                                            ))
+                                                            .family(font_semibold())
+                                                            .size(12.5)
+                                                            .color(WARN_RED),
+                                                        );
+                                                        ui.add_space(6.0);
+                                                        ui.horizontal(|ui| {
+                                                            if danger_btn(ui, "Confirm restore").clicked() {
+                                                                do_confirm_import_backup = true;
+                                                            }
+                                                            if soft_btn(ui, "Cancel").clicked() {
+                                                                self.import_backup_pending = None;
+                                                            }
+                                                        });
+                                                    });
+                                            }
+                                        },
+                                    );
                                 }
                             }
                         });
-                        cols[1].vertical(|ui| {
-                            for (flag, name) in [
-                                (&mut src.yts, "YTS (Movies)"),
-                                (&mut src.solidtorrents, "SolidTorrents"),
-                                (&mut src.limetorrents, "LimeTorrents"),
-                                (&mut src.nyaa, "Nyaa"),
-                            ] {
-                                if ui.checkbox(flag, name).changed() {
-                                    self.settings_dirty = true;
-                                }
-                            }
-                        });
-                        cols[2].vertical(|ui| {
-                            for (flag, name) in [
-                                (&mut src.animetosho, "AnimeTosho"),
-                                (&mut src.sukebei, "Sukebei"),
-                                (&mut src.jackett, "Jackett (Torznab)"),
-                            ] {
-                                if ui.checkbox(flag, name).changed() {
-                                    self.settings_dirty = true;
-                                }
-                            }
-                        });
+                        ui.add_space(24.0);
                     });
-                    if self.data.settings.torrent_sources.jackett {
-                        ui.columns(2, |cols| {
-                            cols[0].vertical(|ui| {
-                                field_label(ui, "Jackett URL");
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut self.data.settings.jackett_url)
-                                            .desired_width(f32::INFINITY),
-                                    )
-                                    .changed()
-                                {
-                                    self.settings_dirty = true;
-                                }
-                            });
-                            cols[1].vertical(|ui| {
-                                field_label(ui, "Jackett API key");
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.data.settings.jackett_api_key,
-                                        )
-                                        .password(true)
-                                        .desired_width(f32::INFINITY),
-                                    )
-                                    .changed()
-                                {
-                                    self.settings_dirty = true;
-                                }
-                            });
-                        });
-                    }
-                },
-            );
-
-            ui.add_space(10.0);
-
-            // 6. Live TV
-            collapsible_section(
-                ui,
-                "sec_livetv",
-                "LIVE TV (HDHOMERUN TUNER & IPTV)",
-                false,
-                Some(ltv_pill),
-                |ui| {
-                    if ui
-                        .checkbox(
-                            &mut self.data.settings.live_tv_enabled,
-                            "Enable Live TV HDHomeRun server",
-                        )
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                    ui.columns(4, |cols| {
-                        cols[0].vertical(|ui| {
-                            field_label(ui, "Port");
-                            if ui
-                                .add(egui::DragValue::new(&mut self.data.settings.live_tv_port).range(1024..=65535))
-                                .changed()
-                            {
-                                self.settings_dirty = true;
-                            }
-                        });
-                        cols[1].vertical(|ui| {
-                            field_label(ui, "Bind");
-                            let prev_b = self.data.settings.live_tv_bind.clone();
-                            egui::ComboBox::from_id_salt("ltv_bind")
-                                .width(120.0)
-                                .selected_text(&self.data.settings.live_tv_bind)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.data.settings.live_tv_bind, "lan".into(), "lan");
-                                    ui.selectable_value(&mut self.data.settings.live_tv_bind, "localhost".into(), "localhost");
-                                });
-                            if self.data.settings.live_tv_bind != prev_b {
-                                self.settings_dirty = true;
-                            }
-                        });
-                        cols[2].vertical(|ui| {
-                            field_label(ui, "Tuners");
-                            if ui
-                                .add(egui::DragValue::new(&mut self.data.settings.live_tv_tuners).range(1..=16))
-                                .changed()
-                            {
-                                self.settings_dirty = true;
-                            }
-                        });
-                        cols[3].vertical(|ui| {
-                            field_label(ui, "Buffer mode");
-                            let prev_m = self.data.settings.live_tv_buffer_mode.clone();
-                            egui::ComboBox::from_id_salt("ltv_buf")
-                                .width(120.0)
-                                .selected_text(&self.data.settings.live_tv_buffer_mode)
-                                .show_ui(ui, |ui| {
-                                    for m in ["memory", "ffmpeg", "off"] {
-                                        ui.selectable_value(&mut self.data.settings.live_tv_buffer_mode, m.into(), m);
-                                    }
-                                });
-                            if self.data.settings.live_tv_buffer_mode != prev_m {
-                                self.settings_dirty = true;
-                            }
-                        });
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(text_dim("Source:", 13.0));
-                        let prev_s = self.data.settings.live_tv_source_type.clone();
-                        egui::ComboBox::from_id_salt("ltv_src")
-                            .width(130.0)
-                            .selected_text(&self.data.settings.live_tv_source_type)
-                            .show_ui(ui, |ui| {
-                                for s in ["none", "direct", "m3u", "xtream"] {
-                                    ui.selectable_value(&mut self.data.settings.live_tv_source_type, s.into(), s);
-                                }
-                            });
-                        if self.data.settings.live_tv_source_type != prev_s {
-                            self.settings_dirty = true;
-                        }
-                        ui.add_space(12.0);
-                        if ui
-                            .checkbox(&mut self.data.settings.live_tv_hide_adult, "Hide adult channels")
-                            .changed()
-                        {
-                            self.settings_dirty = true;
-                        }
-                        if ui
-                            .checkbox(&mut self.data.settings.live_tv_fake_epg_missing, "Fake EPG when missing")
-                            .changed()
-                        {
-                            self.settings_dirty = true;
-                        }
-                    });
-                    match self.data.settings.live_tv_source_type.as_str() {
-                        "direct" => {
-                            field_label(ui, "Direct stream URL");
-                            if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_direct_url).desired_width(f32::INFINITY)).changed() {
-                                self.settings_dirty = true;
-                            }
-                        }
-                        "m3u" => {
-                            field_label(ui, "M3U playlist URL or local file path");
-                            if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_m3u_url).desired_width(f32::INFINITY)).changed() {
-                                self.settings_dirty = true;
-                            }
-                        }
-                        "xtream" => {
-                            ui.columns(3, |cols| {
-                                cols[0].vertical(|ui| {
-                                    field_label(ui, "Xtream host");
-                                    if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_xtream_host).desired_width(f32::INFINITY)).changed() {
-                                        self.settings_dirty = true;
-                                    }
-                                });
-                                cols[1].vertical(|ui| {
-                                    field_label(ui, "Username");
-                                    if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_xtream_username).desired_width(f32::INFINITY)).changed() {
-                                        self.settings_dirty = true;
-                                    }
-                                });
-                                cols[2].vertical(|ui| {
-                                    field_label(ui, "Password");
-                                    if ui.add(egui::TextEdit::singleline(&mut self.data.settings.live_tv_xtream_password).password(true).desired_width(f32::INFINITY)).changed() {
-                                        self.settings_dirty = true;
-                                    }
-                                });
-                            });
-                        }
-                        _ => {}
-                    }
-                    ui.columns(2, |cols| {
-                        cols[0].vertical(|ui| {
-                            field_label(ui, "XMLTV URL (optional .xml or .xml.gz)");
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.data.settings.live_tv_xmltv_url)
-                                        .desired_width(f32::INFINITY),
-                                )
-                                .changed()
-                            {
-                                self.settings_dirty = true;
-                            }
-                        });
-                        cols[1].vertical(|ui| {
-                            field_label(ui, "FFmpeg path (auto-detected if blank)");
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.data.settings.live_tv_ffmpeg_path)
-                                        .desired_width(f32::INFINITY),
-                                )
-                                .changed()
-                            {
-                                self.settings_dirty = true;
-                            }
-                        });
-                    });
-                },
-            );
-
-            ui.add_space(10.0);
-
-            // 7. Telegram Bot
-            collapsible_section(
-                ui,
-                "sec_telegram",
-                "TELEGRAM BOT",
-                false,
-                Some(tg_pill),
-                |ui| {
-                    if ui
-                        .checkbox(&mut self.data.settings.telegram_enabled, "Enable Telegram bot polling")
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                    field_label(ui, "Bot token");
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.data.settings.telegram_bot_token)
-                                .password(true)
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                    ui.columns(2, |cols| {
-                        cols[0].vertical(|ui| {
-                            field_label(ui, "Admin chat IDs");
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.data.settings.telegram_admin_chat_ids)
-                                        .hint_text("Comma-separated chat IDs")
-                                        .desired_width(f32::INFINITY),
-                                )
-                                .changed()
-                            {
-                                self.settings_dirty = true;
-                            }
-                        });
-                        cols[1].vertical(|ui| {
-                            field_label(ui, "Request-only chat IDs");
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.data.settings.telegram_request_chat_ids)
-                                        .hint_text("Comma-separated chat IDs")
-                                        .desired_width(f32::INFINITY),
-                                )
-                                .changed()
-                            {
-                                self.settings_dirty = true;
-                            }
-                        });
-                    });
-                    if ui
-                        .add_enabled(!self.tg_testing, egui::Button::new("Send test message"))
-                        .clicked()
-                    {
-                        do_test_tg = true;
-                    }
-                },
-            );
-
-            ui.add_space(10.0);
-
-            // 8. Web Request Portal
-            collapsible_section(
-                ui,
-                "sec_portal",
-                "WEB REQUEST PORTAL",
-                false,
-                Some(portal_pill),
-                |ui| {
-                    if ui
-                        .checkbox(&mut self.data.settings.web_portal_enabled, "Enable Web Request Portal")
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                    ui.columns(2, |cols| {
-                        cols[0].vertical(|ui| {
-                            field_label(ui, "Port & Bind");
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(egui::DragValue::new(&mut self.data.settings.web_portal_port).range(1024..=65535))
-                                    .changed()
-                                {
-                                    self.settings_dirty = true;
-                                }
-                                let prev_b = self.data.settings.web_portal_bind.clone();
-                                egui::ComboBox::from_id_salt("portal_bind")
-                                    .width(120.0)
-                                    .selected_text(&self.data.settings.web_portal_bind)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut self.data.settings.web_portal_bind, "localhost".into(), "localhost");
-                                        ui.selectable_value(&mut self.data.settings.web_portal_bind, "lan".into(), "lan");
-                                    });
-                                if self.data.settings.web_portal_bind != prev_b {
-                                    self.settings_dirty = true;
-                                }
-                            });
-                        });
-                        cols[1].vertical(|ui| {
-                            field_label(ui, "Admin password (scrypt)");
-                            ui.horizontal(|ui| {
-                                let w = (ui.available_width() - 115.0).max(120.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.portal_new_password)
-                                        .password(true)
-                                        .hint_text(if self.data.settings.web_portal_admin_password_hash.is_empty() {
-                                            "Set admin password…"
-                                        } else {
-                                            "Password set (enter to change)"
-                                        })
-                                        .desired_width(w),
-                                );
-                                if soft_btn(ui, "Set password").clicked() {
-                                    do_set_portal_pw = true;
-                                }
-                            });
-                        });
-                    });
-                },
-            );
-
-            ui.add_space(10.0);
-
-            // 9. FTP Auto-Upload
-            collapsible_section(
-                ui,
-                "sec_ftp",
-                "FTP AUTO-UPLOAD",
-                false,
-                Some(ftp_pill),
-                |ui| {
-                    if ui
-                        .checkbox(&mut self.data.settings.ftp_enabled, "Upload finished downloads via FTP")
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                    ui.columns(4, |cols| {
-                        cols[0].vertical(|ui| {
-                            field_label(ui, "Host");
-                            if ui.add(egui::TextEdit::singleline(&mut self.data.settings.ftp_host).desired_width(f32::INFINITY)).changed() {
-                                self.settings_dirty = true;
-                            }
-                        });
-                        cols[1].vertical(|ui| {
-                            field_label(ui, "Port");
-                            if ui.add(egui::DragValue::new(&mut self.data.settings.ftp_port).range(1..=65535)).changed() {
-                                self.settings_dirty = true;
-                            }
-                        });
-                        cols[2].vertical(|ui| {
-                            field_label(ui, "Username");
-                            if ui.add(egui::TextEdit::singleline(&mut self.data.settings.ftp_user).desired_width(f32::INFINITY)).changed() {
-                                self.settings_dirty = true;
-                            }
-                        });
-                        cols[3].vertical(|ui| {
-                            field_label(ui, "Password");
-                            if ui.add(egui::TextEdit::singleline(&mut self.data.settings.ftp_password).password(true).desired_width(f32::INFINITY)).changed() {
-                                self.settings_dirty = true;
-                            }
-                        });
-                    });
-                    field_label(ui, "Remote base path");
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 96.0).max(160.0);
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.data.settings.ftp_remote_base_path)
-                                    .hint_text("/media/nightfeed")
-                                    .desired_width(w),
-                            )
-                            .changed()
-                        {
-                            self.settings_dirty = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                !self.ftp_testing,
-                                egui::Button::new(if self.ftp_testing { "Testing…" } else { "Test FTP" }),
-                            )
-                            .clicked()
-                        {
-                            do_test_ftp = true;
-                        }
-                    });
-                },
-            );
-
-            ui.add_space(10.0);
-
-            // 10. MCP Server
-            collapsible_section(
-                ui,
-                "sec_mcp",
-                "MCP SERVER (AI AGENT CONTROL)",
-                false,
-                Some(mcp_pill),
-                |ui| {
-                    if ui
-                        .checkbox(
-                            &mut self.data.settings.mcp_enabled,
-                            "Enable localhost MCP HTTP server",
-                        )
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                    ui.columns(2, |cols| {
-                        cols[0].vertical(|ui| {
-                            field_label(ui, "Port");
-                            if ui
-                                .add(egui::DragValue::new(&mut self.data.settings.mcp_port).range(1024..=65535))
-                                .changed()
-                            {
-                                self.settings_dirty = true;
-                            }
-                        });
-                        cols[1].vertical(|ui| {
-                            field_label(ui, "Bearer token");
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.data.settings.mcp_token)
-                                        .desired_width(f32::INFINITY),
-                                )
-                                .changed()
-                            {
-                                self.settings_dirty = true;
-                            }
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        if soft_btn(ui, "Copy agent config").clicked() {
-                            do_copy_mcp = true;
-                        }
-                        if soft_btn(ui, "Regenerate token").clicked() {
-                            do_regen_mcp = true;
-                        }
-                    });
-                },
-            );
-
-            ui.add_space(10.0);
-
-            // 11. Backup & Shared Store Info
-            collapsible_section(
-                ui,
-                "sec_backup",
-                "BACKUP & SHARED ELECTRON STORE",
-                false,
-                None,
-                |ui| {
-                    field_label(ui, "Store file");
-                    ui.label(text_mono(
-                        store::store_path().display().to_string(),
-                        12.0,
-                        TEXT_SECONDARY,
-                    ));
-                    ui.horizontal(|ui| {
-                        if soft_btn(ui, "Export backup JSON…").clicked() {
-                            do_export_backup = true;
-                        }
-                        if soft_btn(ui, "Open data folder").clicked() {
-                            let _ = open::that(store::app_data_dir());
-                        }
-                    });
-                },
-            );
-            ui.add_space(20.0);
+            });
         });
 
         let ctx = ui.ctx().clone();
@@ -6126,6 +8423,38 @@ impl NightfeedApp {
                 }
             }
         }
+        if do_pick_import_backup {
+            if let Some(src) = rfd::FileDialog::new()
+                .add_filter("Nightfeed Backup JSON", &["json"])
+                .pick_file()
+            {
+                match std::fs::read_to_string(&src)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| {
+                        serde_json::from_str::<AppData>(raw.trim_start_matches('\u{feff}'))
+                            .map_err(|e| e.to_string())
+                    }) {
+                    Ok(parsed) => {
+                        self.import_backup_pending = Some((src, parsed));
+                    }
+                    Err(e) => self.set_toast(format!("Invalid backup file: {}", e), true),
+                }
+            }
+        }
+        if do_confirm_import_backup {
+            if let Some((_, mut imported)) = self.import_backup_pending.take() {
+                normalize_settings(&mut imported.settings);
+                let sc = imported.shows.len();
+                let mc = imported.movies.len();
+                self.data = imported;
+                self.settings_dirty = false;
+                self.persist();
+                self.set_toast(
+                    format!("Backup restored ({} shows, {} movies)", sc, mc),
+                    false,
+                );
+            }
+        }
     }
 
     fn render_logs(&mut self, ui: &mut Ui) {
@@ -6244,7 +8573,8 @@ impl eframe::App for NightfeedApp {
                 }
             });
 
-        // Floating modal torrent picker renders cleanly above every screen
+        // Floating modal overlays render cleanly above every screen
         self.render_torrent_search_modal(ctx);
+        self.render_epg_picker_modal(ctx);
     }
 }
