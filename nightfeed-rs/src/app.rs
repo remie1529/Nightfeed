@@ -226,8 +226,13 @@ pub struct NightfeedApp {
     torrent_searching: bool,
     torrent_results: Vec<SearchResult>,
 
-    // Auto-hunt state
+    // Auto-hunt & periodic refresh scheduler state
     hunting: bool,
+    hunt_was_quiet: bool,
+    refresh_was_quiet: bool,
+    startup_hunt_done: bool,
+    started_at: std::time::Instant,
+    last_scheduled_cycle: std::time::Instant,
 
     // Calendar state
     calendar_week_offset: i64,
@@ -299,6 +304,20 @@ impl NightfeedApp {
     pub fn new(rt: Handle) -> Self {
         let mut data = store::load_app_data().unwrap_or_default();
         normalize_settings(&mut data.settings);
+        // Refresh local statuses immediately on startup so episodes that aired since last run
+        // flip `upcoming` -> `missing` right away.
+        for s in &mut data.shows {
+            refresh_show_local_statuses(s, &data.settings, &data.episode_overrides);
+        }
+        for m in &mut data.movies {
+            if let Some(p) = find_local_movie(m, &data.settings) {
+                m.local_path = Some(p);
+                m.status = "downloaded".into();
+            } else if m.status == "downloaded" {
+                m.local_path = None;
+                m.status = "missing".into();
+            }
+        }
         let (log_path, log_text) = read_latest_log_tail(400);
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         let (ev_tx, engine_rx) = mpsc::unbounded_channel();
@@ -421,6 +440,11 @@ impl NightfeedApp {
             torrent_searching: false,
             torrent_results: Vec::new(),
             hunting: false,
+            hunt_was_quiet: false,
+            refresh_was_quiet: false,
+            startup_hunt_done: false,
+            started_at: std::time::Instant::now(),
+            last_scheduled_cycle: std::time::Instant::now(),
             calendar_week_offset: 0,
             settings_dirty: false,
             update_checking: false,
@@ -817,7 +841,16 @@ impl NightfeedApp {
                 BgEvent::RefreshAllDone => {
                     self.refreshing_all = false;
                     self.persist();
-                    self.set_toast("Finished refreshing library", false);
+                    if !self.refresh_was_quiet {
+                        self.set_toast("Finished refreshing library", false);
+                    }
+                    // Match Electron: automatically run auto-hunt after library refresh completes
+                    if self.data.settings.auto_download_enabled
+                        && !self.vpn.kill_switch_active()
+                        && !self.hunting
+                    {
+                        self.start_auto_hunt_internal(ctx, true);
+                    }
                 }
                 BgEvent::TorrentSearchDone {
                     results,
@@ -834,15 +867,23 @@ impl NightfeedApp {
                 }
                 BgEvent::HuntPlanned(intents) => {
                     self.hunting = false;
+                    let quiet = self.hunt_was_quiet;
                     if intents.is_empty() {
-                        self.set_toast("Auto-hunt complete: no new matching torrents found", false);
+                        if !quiet {
+                            self.set_toast(
+                                "Auto-hunt complete: no new matching torrents found",
+                                false,
+                            );
+                        }
                     } else {
                         let count = intents.len();
                         for req in intents {
                             self.launch_download_request(req);
                         }
                         self.set_toast(format!("Auto-hunt started {} download(s)", count), false);
-                        self.tab = Tab::Downloads;
+                        if !quiet {
+                            self.tab = Tab::Downloads;
+                        }
                     }
                 }
                 BgEvent::UpdateChecked { res, quiet } => {
@@ -1533,13 +1574,35 @@ impl NightfeedApp {
     }
 
     fn start_auto_hunt(&mut self, ctx: &egui::Context) {
+        self.start_auto_hunt_internal(ctx, false);
+    }
+
+    fn start_auto_hunt_internal(&mut self, ctx: &egui::Context, quiet: bool) {
         if self.hunting {
             return;
         }
-        if !self.ensure_vpn_allows_torrents() {
+        if quiet {
+            if self.vpn.kill_switch_active() {
+                return;
+            }
+        } else if !self.ensure_vpn_allows_torrents() {
             return;
         }
+        // Re-evaluate local statuses in-memory too so newly aired episodes show as `missing`
+        for s in &mut self.data.shows {
+            refresh_show_local_statuses(s, &self.data.settings, &self.data.episode_overrides);
+        }
+        for m in &mut self.data.movies {
+            if let Some(p) = find_local_movie(m, &self.data.settings) {
+                m.local_path = Some(p);
+                m.status = "downloaded".into();
+            } else if m.status == "downloaded" {
+                m.local_path = None;
+                m.status = "missing".into();
+            }
+        }
         self.hunting = true;
+        self.hunt_was_quiet = quiet;
         let data_clone = self.data.clone();
         let mut busy_eps = HashSet::new();
         let mut busy_mov = HashSet::new();
@@ -1559,6 +1622,49 @@ impl NightfeedApp {
             let _ = tx.send(BgEvent::HuntPlanned(intents));
             c.request_repaint();
         });
+    }
+
+    /// Automatic startup & periodic library refresh + auto-hunt scheduler (matches Electron).
+    fn tick_scheduler(&mut self, ctx: &egui::Context) {
+        // 1. One-time startup auto-hunt once app has settled (~15s) and VPN (if enabled) is up.
+        if !self.startup_hunt_done {
+            let elapsed = self.started_at.elapsed().as_secs();
+            if !self.data.settings.auto_download_enabled {
+                self.startup_hunt_done = true;
+            } else if elapsed >= 15 {
+                if !self.vpn.kill_switch_active() {
+                    self.startup_hunt_done = true;
+                    append_log("hunt", "Running startup auto-hunt pass");
+                    self.start_auto_hunt_internal(ctx, true);
+                } else if elapsed >= 120 {
+                    // Stop waiting after 2 minutes if VPN never connected; periodic timer will retry later.
+                    self.startup_hunt_done = true;
+                }
+            }
+        }
+
+        // 2. Periodic library refresh + auto-hunt every `refresh_interval_minutes`.
+        let interval_min = self.data.settings.refresh_interval_minutes;
+        if interval_min > 0
+            && self.last_scheduled_cycle.elapsed().as_secs() >= interval_min.saturating_mul(60)
+        {
+            self.last_scheduled_cycle = std::time::Instant::now();
+            if !self.refreshing_all && !self.hunting {
+                if !self.data.shows.is_empty() {
+                    append_log(
+                        "library",
+                        &format!(
+                            "Scheduled library refresh + auto-hunt (every {} min)",
+                            interval_min
+                        ),
+                    );
+                    self.start_refresh_all_internal(ctx, true);
+                } else if self.data.settings.auto_download_enabled && !self.vpn.kill_switch_active()
+                {
+                    self.start_auto_hunt_internal(ctx, true);
+                }
+            }
+        }
     }
 
     fn start_tv_search(&mut self, ctx: &egui::Context) {
@@ -1593,6 +1699,7 @@ impl NightfeedApp {
             }
         }
         self.hunting = true;
+        self.hunt_was_quiet = false;
         let tx = self.bg_tx.clone();
         let c = ctx.clone();
         self.rt.spawn(async move {
@@ -1629,10 +1736,15 @@ impl NightfeedApp {
     }
 
     fn start_refresh_all(&mut self, ctx: &egui::Context) {
+        self.start_refresh_all_internal(ctx, false);
+    }
+
+    fn start_refresh_all_internal(&mut self, ctx: &egui::Context, quiet: bool) {
         if self.refreshing_all || self.data.shows.is_empty() {
             return;
         }
         self.refreshing_all = true;
+        self.refresh_was_quiet = quiet;
         let ids: Vec<i64> = self.data.shows.iter().map(|s| s.tmdb_id).collect();
         let total = ids.len();
         self.refresh_progress = (0, total);
@@ -9191,6 +9303,7 @@ impl eframe::App for NightfeedApp {
         self.poll_bg(ctx);
         self.poll_engine(ctx);
         self.poll_services(ctx);
+        self.tick_scheduler(ctx);
         self.posters.poll(ctx);
         self.render_sidebar(ctx);
 
@@ -9198,6 +9311,9 @@ impl eframe::App for NightfeedApp {
             || self.vpn.status().state == VpnConnectionState::Connecting
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(800));
+        } else {
+            // Wake periodically so startup & scheduled auto-hunt / refresh timers fire even when idle
+            ctx.request_repaint_after(std::time::Duration::from_secs(10));
         }
 
         egui::CentralPanel::default()
