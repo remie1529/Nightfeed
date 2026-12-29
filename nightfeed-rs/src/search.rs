@@ -553,6 +553,47 @@ fn parse_size_to_bytes(text: &str) -> u64 {
     (num * mult).max(0.0) as u64
 }
 
+fn parse_date_str(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        if n > 10_000_000_000 {
+            return Some(n / 1000);
+        }
+        if n > 946_684_800 {
+            return Some(n);
+        }
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp());
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(s) {
+        return Some(dt.timestamp());
+    }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return Some(ndt.and_utc().timestamp());
+    }
+    if let Ok(nd) = chrono::NaiveDate::parse_from_str(s.get(0..10).unwrap_or(s), "%Y-%m-%d") {
+        return nd.and_hms_opt(0, 0, 0).map(|dt| dt.and_utc().timestamp());
+    }
+    None
+}
+
+fn parse_timestamp_val(v: Option<&Value>) -> Option<i64> {
+    let v = v?;
+    if let Some(n) = v.as_i64() {
+        if n > 10_000_000_000 {
+            return Some(n / 1000);
+        }
+        if n > 946_684_800 {
+            return Some(n);
+        }
+    }
+    v.as_str().and_then(parse_date_str)
+}
+
 fn http_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(14))
@@ -586,6 +627,7 @@ async fn search_apibay(client: reqwest::Client, query: String) -> Result<Vec<Sea
             .get("leechers")
             .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
             .unwrap_or(0);
+        let published_at = parse_timestamp_val(item.get("added"));
         out.push(SearchResult {
             title: name.to_string(),
             magnet: build_magnet(&hash, name),
@@ -595,6 +637,7 @@ async fn search_apibay(client: reqwest::Client, query: String) -> Result<Vec<Sea
             source: "apibay".into(),
             resolution: detect_resolution(name),
             info_hash: hash,
+            published_at,
         });
     }
     Ok(out)
@@ -638,6 +681,7 @@ async fn search_knaben(client: reqwest::Client, query: String) -> Result<Vec<Sea
                 source: "knaben".into(),
                 resolution: detect_resolution(title),
                 info_hash: hash,
+                published_at: parse_timestamp_val(hit.get("date")),
             });
         }
     }
@@ -671,6 +715,7 @@ async fn search_torrentscsv(client: reqwest::Client, query: String) -> Result<Ve
                 source: "torrentscsv".into(),
                 resolution: detect_resolution(title),
                 info_hash: hash,
+                published_at: parse_timestamp_val(item.get("created_unix")),
             });
         }
     }
@@ -720,6 +765,9 @@ async fn search_yts(client: reqwest::Client, query: String) -> Result<Vec<Search
                         source: "yts".into(),
                         resolution: detect_resolution(&full_title),
                         info_hash: hash,
+                        published_at: parse_timestamp_val(
+                            t.get("date_uploaded_unix").or_else(|| t.get("date_uploaded")),
+                        ),
                     });
                 }
             }
@@ -768,6 +816,7 @@ async fn search_eztv(client: reqwest::Client, imdb_id: Option<String>) -> Result
                 source: "eztv".into(),
                 resolution: detect_resolution(title),
                 info_hash: hash,
+                published_at: parse_timestamp_val(item.get("date_released_unix")),
             });
         }
     }
@@ -806,6 +855,7 @@ async fn search_solidtorrents(client: reqwest::Client, query: String) -> Result<
                 source: "solidtorrents".into(),
                 resolution: detect_resolution(title),
                 info_hash: hash,
+                published_at: parse_timestamp_val(item.get("imported")),
             });
         }
     }
@@ -825,6 +875,7 @@ async fn search_nyaa_rss(
     static RE_SEEDS: OnceLock<Regex> = OnceLock::new();
     static RE_LEECH: OnceLock<Regex> = OnceLock::new();
     static RE_MAG: OnceLock<Regex> = OnceLock::new();
+    static RE_PUB: OnceLock<Regex> = OnceLock::new();
 
     let mut out = Vec::new();
     for cap in RE_ITEM
@@ -868,6 +919,10 @@ async fn search_nyaa_rss(
             .captures(body)
             .and_then(|c| c[1].parse::<u64>().ok())
             .unwrap_or(0);
+        let published_at = RE_PUB
+            .get_or_init(|| Regex::new(r"(?is)<pubDate>([^<]+)</pubDate>").unwrap())
+            .captures(body)
+            .and_then(|c| parse_date_str(&c[1]));
         out.push(SearchResult {
             title: title.clone(),
             magnet: if mag.starts_with("magnet:") {
@@ -881,6 +936,7 @@ async fn search_nyaa_rss(
             source: source.into(),
             resolution: detect_resolution(&title),
             info_hash: hash,
+            published_at,
         });
     }
     Ok(out)
@@ -939,6 +995,7 @@ async fn search_jackett(
                 source: "jackett".into(),
                 resolution: detect_resolution(title),
                 info_hash: hash,
+                published_at: parse_timestamp_val(item.get("PublishDate")),
             });
         }
     }
@@ -961,12 +1018,14 @@ async fn search_html_magnets(
     static RE_DN: OnceLock<Regex> = OnceLock::new();
     static RE_SIZE: OnceLock<Regex> = OnceLock::new();
     static RE_NUM: OnceLock<Regex> = OnceLock::new();
+    static RE_ISO: OnceLock<Regex> = OnceLock::new();
 
     let re_mag = RE_MAG.get_or_init(|| Regex::new(r#"(?i)magnet:\?[^"'\s<>]+"#).unwrap());
     let re_dn = RE_DN.get_or_init(|| Regex::new(r"(?i)[?&]dn=([^&]+)").unwrap());
     let re_size = RE_SIZE
         .get_or_init(|| Regex::new(r"(?i)(\d+(?:\.\d+)?\s*(?:GiB|MiB|GB|MB))").unwrap());
     let re_num = RE_NUM.get_or_init(|| Regex::new(r"<td[^>]*>\s*(\d{1,6})\s*</td>").unwrap());
+    let re_iso = RE_ISO.get_or_init(|| Regex::new(r"\b(20\d{2}-\d{2}-\d{2})\b").unwrap());
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -1004,6 +1063,7 @@ async fn search_html_magnets(
             .captures(ctx)
             .and_then(|c| c[1].parse::<u64>().ok())
             .unwrap_or(1);
+        let published_at = re_iso.captures(ctx).and_then(|c| parse_date_str(&c[1]));
         out.push(SearchResult {
             title: title.trim().to_string(),
             magnet: mag,
@@ -1013,6 +1073,7 @@ async fn search_html_magnets(
             source: source.into(),
             resolution: detect_resolution(&title),
             info_hash: hash,
+            published_at,
         });
     }
     Ok(out)
@@ -1027,6 +1088,7 @@ async fn search_subsplease(client: reqwest::Client, query: String) -> Result<Vec
     let mut out = Vec::new();
     if let Some(obj) = data.as_object() {
         for (title, entry) in obj {
+            let published_at = parse_timestamp_val(entry.get("release_date"));
             if let Some(dls) = entry.get("downloads").and_then(|v| v.as_array()) {
                 for d in dls {
                     let mag = d.get("magnet").and_then(|v| v.as_str()).unwrap_or("");
@@ -1049,6 +1111,7 @@ async fn search_subsplease(client: reqwest::Client, query: String) -> Result<Vec
                         source: "subsplease".into(),
                         resolution: detect_resolution(&full_title),
                         info_hash: hash,
+                        published_at,
                     });
                 }
             }
@@ -1178,6 +1241,9 @@ async fn run_parallel_indexers(
                         }
                         if item.size > prev.size {
                             prev.size = item.size;
+                        }
+                        if prev.published_at.is_none() {
+                            prev.published_at = item.published_at;
                         }
                     }
                     None => {

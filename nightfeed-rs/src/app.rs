@@ -213,6 +213,15 @@ fn fmt_bytes(b: u64) -> String {
     }
 }
 
+fn fmt_torrent_added(ts: Option<i64>) -> String {
+    let Some(secs) = ts else {
+        return "—".into();
+    };
+    chrono::DateTime::<Utc>::from_timestamp(secs, 0)
+        .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "—".into())
+}
+
 fn fmt_speed(bps: f64) -> String {
     if bps <= 1.0 {
         return "0 KB/s".into();
@@ -4039,7 +4048,7 @@ impl NightfeedApp {
                 }
             });
 
-        let modal_w = (screen.width() - 96.0).clamp(620.0, 920.0);
+        let modal_w = (screen.width() - 96.0).clamp(680.0, 1000.0);
         egui::Window::new(&title)
             .id(egui::Id::new("torrent_picker_modal"))
             .title_bar(false)
@@ -4112,17 +4121,19 @@ impl NightfeedApp {
                                 let gap = 10.0_f32;
                                 let w_res = 62.0_f32;
                                 let w_size = 76.0_f32;
-                                let w_seeds = 58.0_f32;
+                                let w_seeds = 56.0_f32;
+                                let w_added = 86.0_f32;
                                 let w_src = 92.0_f32;
                                 let w_act = 66.0_f32;
-                                let w_title = (inner_w - w_res - w_size - w_seeds - w_src - w_act - gap * 5.0)
+                                let w_title = (inner_w - w_res - w_size - w_seeds - w_added - w_src - w_act - gap * 6.0)
                                     .max(180.0);
 
                                 let x_res = 0.0;
                                 let x_title = x_res + w_res + gap;
                                 let x_size = x_title + w_title + gap;
                                 let x_seeds = x_size + w_size + gap;
-                                let x_src = x_seeds + w_seeds + gap;
+                                let x_added = x_seeds + w_seeds + gap;
+                                let x_src = x_added + w_added + gap;
                                 let x_act = x_src + w_src + gap;
 
                                 let col_r = |base: egui::Rect, dx: f32, w: f32| {
@@ -4139,6 +4150,7 @@ impl NightfeedApp {
                                     (x_title, w_title, "RELEASE", false),
                                     (x_size, w_size, "SIZE", false),
                                     (x_seeds, w_seeds, "SEEDS", false),
+                                    (x_added, w_added, "ADDED", false),
                                     (x_src, w_src, "SOURCE", false),
                                     (x_act, w_act, "GET", true),
                                 ] {
@@ -4221,6 +4233,18 @@ impl NightfeedApp {
                                                         WARN_RED
                                                     };
                                                     ui.label(text_mono(r.seeders.to_string(), 12.0, col));
+                                                });
+                                            },
+                                        );
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new().max_rect(col_r(row_r, x_added, w_added)),
+                                            |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    ui.label(text_mono(
+                                                        fmt_torrent_added(r.published_at),
+                                                        11.5,
+                                                        TEXT_MUTED,
+                                                    ));
                                                 });
                                             },
                                         );

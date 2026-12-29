@@ -827,6 +827,7 @@ pub struct SearchResult {
     pub source: String,
     pub resolution: Option<String>,
     pub info_hash: String,
+    pub published_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
