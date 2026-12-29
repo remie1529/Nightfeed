@@ -19,7 +19,7 @@ mod updater;
 mod vpn;
 mod web_portal;
 
-use app::NightfeedApp;
+use app::{AppRuntimes, NightfeedApp};
 use std::sync::Arc;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../build/icon.png");
@@ -34,12 +34,29 @@ fn load_app_icon() -> Option<Arc<egui::IconData>> {
     }))
 }
 
-fn main() -> eframe::Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
+fn build_named_runtime(name: &'static str, workers: usize) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_name(name)
+        .worker_threads(workers)
         .enable_all()
         .build()
-        .expect("Failed to start Tokio runtime");
-    let handle = rt.handle().clone();
+        .unwrap_or_else(|e| panic!("Failed to start Tokio runtime {}: {}", name, e))
+}
+
+fn main() -> eframe::Result<()> {
+    // Isolate heavy subsystems onto dedicated OS thread pools (matching Electron's split processes):
+    // 1. `nf-torrent`  — librqbit peer I/O, DHT/trackers, piece hashing, cross-drive file moves
+    // 2. `nf-services` — Live TV HDHomeRun/FFmpeg, OpenVPN manager, Telegram, Web Portal, MCP
+    // 3. `nf-media`    — TVMaze/IMDb, torrent indexers, Auto-Hunt, poster cache, updates, disk saves
+    let torrent_rt = build_named_runtime("nf-torrent", 4);
+    let services_rt = build_named_runtime("nf-services", 3);
+    let media_rt = build_named_runtime("nf-media", 4);
+
+    let runtimes = AppRuntimes {
+        torrent: torrent_rt.handle().clone(),
+        services: services_rt.handle().clone(),
+        media: media_rt.handle().clone(),
+    };
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("Nightfeed (Rust Beta v{})", types::APP_VERSION))
@@ -54,12 +71,18 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let res = eframe::run_native(
         "Nightfeed",
         options,
         Box::new(move |cc| {
             theme::apply_theme(&cc.egui_ctx);
-            Ok(Box::new(NightfeedApp::new(handle)))
+            Ok(Box::new(NightfeedApp::new(runtimes)))
         }),
-    )
+    );
+
+    // Keep runtimes alive until the UI exits cleanly.
+    drop(media_rt);
+    drop(services_rt);
+    drop(torrent_rt);
+    res
 }

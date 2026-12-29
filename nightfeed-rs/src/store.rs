@@ -1,4 +1,4 @@
-use crate::types::{AppData, AppSettings, Episode, Movie, Show};
+use crate::types::{AppData, AppSettings, Movie, Show};
 use anyhow::{Context, Result};
 use chrono::Local;
 use directories::BaseDirs;

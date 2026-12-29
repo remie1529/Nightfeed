@@ -162,6 +162,21 @@ enum BgEvent {
     OpenVpnUpdateChecked(Result<OpenVpnUpdateCheck, String>),
     OpenVpnDownloadProgress(u8),
     OpenVpnDownloaded(Result<PathBuf, String>),
+    SaveFailed(String),
+    OpenVpnRedetected {
+        found: bool,
+        version: Option<String>,
+    },
+    LogsLoaded(Option<PathBuf>, String),
+}
+
+/// Dedicated OS thread-pool handles created in `main.rs` so torrent peer I/O,
+/// background services (VPN/Live TV/Telegram/Portal/MCP), and media/indexer/UI work
+/// never contend with each other or stall the UI thread.
+pub struct AppRuntimes {
+    pub torrent: Handle,
+    pub services: Handle,
+    pub media: Handle,
 }
 
 fn fmt_bytes(b: u64) -> String {
@@ -190,6 +205,7 @@ fn fmt_speed(bps: f64) -> String {
 
 pub struct NightfeedApp {
     rt: Handle,
+    save_tx: mpsc::UnboundedSender<AppData>,
     data: AppData,
     posters: PosterCache,
     vpn: VpnManager,
@@ -305,7 +321,7 @@ pub struct NightfeedApp {
 }
 
 impl NightfeedApp {
-    pub fn new(rt: Handle) -> Self {
+    pub fn new(runtimes: AppRuntimes) -> Self {
         let mut data = store::load_app_data().unwrap_or_default();
         normalize_settings(&mut data.settings);
         // Instant zero-disk-I/O air-date check so newly aired episodes show `missing` immediately
@@ -313,27 +329,49 @@ impl NightfeedApp {
         for s in &mut data.shows {
             refresh_show_air_dates_in_memory(s, &data.episode_overrides);
         }
-        let (log_path, log_text) = read_latest_log_tail(400);
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         let (ev_tx, engine_rx) = mpsc::unbounded_channel();
         let (tg_tx, tg_rx) = mpsc::unbounded_channel();
         let (portal_tx, portal_rx) = mpsc::unbounded_channel();
         let (mcp_tx, mcp_rx) = mpsc::unbounded_channel();
 
-        let vpn = VpnManager::new(rt.clone(), &data.settings);
+        // Serialized background persistence worker on `nf-media` so UI edits never stall on disk I/O
+        let (save_tx, mut save_rx) = mpsc::unbounded_channel::<AppData>();
+        {
+            let tx_err = bg_tx.clone();
+            runtimes.media.spawn(async move {
+                while let Some(mut latest) = save_rx.recv().await {
+                    // Coalesce bursty UI edits into a single atomic write of the newest snapshot
+                    while let Ok(newer) = save_rx.try_recv() {
+                        latest = newer;
+                    }
+                    let res = tokio::task::spawn_blocking(move || save_app_data(&latest))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                    if let Err(e) = res {
+                        let _ = tx_err.send(BgEvent::SaveFailed(e));
+                    }
+                }
+            });
+        }
+
+        // Background services run on the dedicated `nf-services` pool
+        let vpn = VpnManager::new(runtimes.services.clone(), &data.settings);
         if data.settings.vpn_enabled {
             vpn.connect(data.settings.clone());
         }
-        let engine = TorrentEngine::new(rt.clone(), ev_tx);
+        // Torrent downloads & piece I/O run on the dedicated `nf-torrent` pool
+        let engine = TorrentEngine::new(runtimes.torrent.clone(), ev_tx);
         let live_tv = LiveTvManager::new(
-            rt.clone(),
+            runtimes.services.clone(),
             &data.settings,
             data.live_tv_lineup.clone(),
             data.shows.clone(),
             data.movies.clone(),
         );
         let telegram = TelegramManager::new(
-            rt.clone(),
+            runtimes.services.clone(),
             &data.settings,
             data.shows.clone(),
             data.movies.clone(),
@@ -341,7 +379,7 @@ impl NightfeedApp {
             tg_tx,
         );
         let web_portal = WebPortalManager::new(
-            rt.clone(),
+            runtimes.services.clone(),
             &data.settings,
             data.shows.clone(),
             data.movies.clone(),
@@ -349,7 +387,7 @@ impl NightfeedApp {
             portal_tx,
         );
         let mcp = McpManager::new(
-            rt.clone(),
+            runtimes.services.clone(),
             &data.settings,
             data.shows.clone(),
             data.movies.clone(),
@@ -358,6 +396,17 @@ impl NightfeedApp {
         );
         let installed_addons = addons::list_installed_addons();
         let addon_settings_cache = addons::read_addon_settings();
+
+        let rt = runtimes.media;
+
+        // Load initial log tail off the UI thread
+        {
+            let tx = bg_tx.clone();
+            rt.spawn_blocking(move || {
+                let (p, t) = read_latest_log_tail(400);
+                let _ = tx.send(BgEvent::LogsLoaded(p, t));
+            });
+        }
 
         // Fast 1-pass background local disk status scan (off the UI thread!) so startup is instant.
         {
@@ -412,7 +461,7 @@ impl NightfeedApp {
         append_log(
             "app",
             &format!(
-                "Nightfeed Rust v{} started (shows={}, movies={}, vpn={}, livetv={}, tg={}, portal={})",
+                "Nightfeed Rust v{} started (shows={}, movies={}, vpn={}, livetv={}, tg={}, portal={}, pools=torrent+services+media)",
                 APP_VERSION,
                 data.shows.len(),
                 data.movies.len(),
@@ -437,6 +486,7 @@ impl NightfeedApp {
             mcp_rx,
             live_downloads: Vec::new(),
             rt,
+            save_tx,
             data,
             tab: Tab::Library,
             lib_filter: LibraryFilter::All,
@@ -480,8 +530,8 @@ impl NightfeedApp {
             ovpn_installer_path: None,
             ovpn_message: None,
             ovpn_error: None,
-            log_path,
-            log_text,
+            log_path: None,
+            log_text: String::new(),
             log_filter: String::new(),
             livetv_tab: LiveTvSubTab::Iptv,
             livetv_refreshing: false,
@@ -545,9 +595,18 @@ impl NightfeedApp {
             self.live_downloads.clone(),
             self.data.telegram_requests.clone(),
         );
-        if let Err(e) = save_app_data(&self.data) {
-            self.set_toast(format!("Save failed: {}", e), true);
-        }
+        // Serialize disk writes on the background persistence worker so the UI never blocks on HDD I/O
+        let _ = self.save_tx.send(self.data.clone());
+    }
+
+    fn reload_logs_async(&self, ctx: &egui::Context) {
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let (p, t) = read_latest_log_tail(400);
+            let _ = tx.send(BgEvent::LogsLoaded(p, t));
+            c.request_repaint();
+        });
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -1101,6 +1160,21 @@ impl NightfeedApp {
                             self.ovpn_message = Some(format!("OpenVPN download failed: {}", e));
                         }
                     }
+                }
+                BgEvent::SaveFailed(e) => {
+                    self.set_toast(format!("Save failed: {}", e), true);
+                }
+                BgEvent::OpenVpnRedetected { found, version } => {
+                    let msg = match version {
+                        Some(v) => format!("Detected OpenVPN v{}", v),
+                        None if found => "Detected OpenVPN".into(),
+                        None => "OpenVPN not found on this PC".into(),
+                    };
+                    self.set_toast(msg, !found);
+                }
+                BgEvent::LogsLoaded(p, t) => {
+                    self.log_path = p;
+                    self.log_text = t;
                 }
             }
             ctx.request_repaint();
@@ -1882,14 +1956,20 @@ impl NightfeedApp {
         if self.ovpn_checking || self.ovpn_downloading {
             return;
         }
-        self.vpn.refresh_openvpn_installation();
-        let installed_ver = self.vpn.status().openvpn_version.clone();
         self.ovpn_checking = true;
         self.ovpn_error = None;
         self.ovpn_message = Some("Checking openvpn.net for latest Windows release…".into());
+        let vpn = self.vpn.clone();
         let tx = self.bg_tx.clone();
         let c = ctx.clone();
         self.rt.spawn(async move {
+            let installed_ver = tokio::task::spawn_blocking(move || {
+                vpn.refresh_openvpn_installation();
+                vpn.status().openvpn_version
+            })
+            .await
+            .ok()
+            .flatten();
             let res = vpn::check_openvpn_update(installed_ver)
                 .await
                 .map_err(|e| e.to_string());
@@ -2168,9 +2248,7 @@ impl NightfeedApp {
                         if resp.clicked() {
                             self.tab = tab;
                             if tab == Tab::Logs {
-                                let (p, t) = read_latest_log_tail(400);
-                                self.log_path = p;
-                                self.log_text = t;
+                                self.reload_logs_async(ui.ctx());
                             } else if tab == Tab::Addons {
                                 self.installed_addons = addons::list_installed_addons();
                                 self.addon_settings_cache = addons::read_addon_settings();
@@ -4691,7 +4769,18 @@ impl NightfeedApp {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(text_bold("Downloads", 26.0));
-                ui.label(text_dim(format!("{} active transfer(s)", self.live_downloads.len()), 13.0));
+                let queued_cnt = self
+                    .live_downloads
+                    .iter()
+                    .filter(|d| d.status == "queued")
+                    .count();
+                let active_cnt = self.live_downloads.len().saturating_sub(queued_cnt);
+                let subtitle = if queued_cnt > 0 {
+                    format!("{} active · {} queued", active_cnt, queued_cnt)
+                } else {
+                    format!("{} active transfer(s)", self.live_downloads.len())
+                };
+                ui.label(text_dim(subtitle, 13.0));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
@@ -4784,17 +4873,25 @@ impl NightfeedApp {
                     ui.add_space(8.0);
                     slim_progress(ui, d.progress as f32, ui.available_width());
                     ui.add_space(4.0);
-                    ui.label(text_mono(
-                        format!(
-                            "{:.1}%  ·  Down {}  ·  Up {}  ·  {} peer(s)",
-                            d.progress * 100.0,
-                            fmt_speed(d.download_speed),
-                            fmt_speed(d.upload_speed),
-                            d.num_peers
-                        ),
-                        11.5,
-                        TEXT_SECONDARY,
-                    ));
+                    if d.status == "queued" {
+                        ui.label(text_mono(
+                            "Waiting for an open download slot (max 3 active)…",
+                            11.5,
+                            TEXT_MUTED,
+                        ));
+                    } else {
+                        ui.label(text_mono(
+                            format!(
+                                "{:.1}%  ·  Down {}  ·  Up {}  ·  {} peer(s)",
+                                d.progress * 100.0,
+                                fmt_speed(d.download_speed),
+                                fmt_speed(d.upload_speed),
+                                d.num_peers
+                            ),
+                            11.5,
+                            TEXT_SECONDARY,
+                        ));
+                    }
                     if let Some(ref err) = d.error {
                         ui.add_space(4.0);
                         ui.label(RichText::new(err).size(12.0).color(WARN_RED));
@@ -9131,14 +9228,18 @@ impl NightfeedApp {
             self.check_openvpn_updates(&ctx);
         }
         if do_redetect_ovpn {
-            self.vpn.refresh_openvpn_installation();
-            let st = self.vpn.status();
-            let msg = match st.openvpn_version {
-                Some(v) => format!("Detected OpenVPN v{}", v),
-                None if st.openvpn_found => "Detected OpenVPN".into(),
-                None => "OpenVPN not found on this PC".into(),
-            };
-            self.set_toast(msg, !st.openvpn_found);
+            let vpn = self.vpn.clone();
+            let tx = self.bg_tx.clone();
+            let c = ctx.clone();
+            self.rt.spawn_blocking(move || {
+                vpn.refresh_openvpn_installation();
+                let st = vpn.status();
+                let _ = tx.send(BgEvent::OpenVpnRedetected {
+                    found: st.openvpn_found,
+                    version: st.openvpn_version,
+                });
+                c.request_repaint();
+            });
         }
         if do_download_ovpn {
             self.download_openvpn_update(&ctx);
@@ -9174,7 +9275,7 @@ impl NightfeedApp {
             }
         }
         if do_disconnect_ovpn {
-            self.vpn.disconnect();
+            self.vpn.disconnect_async();
         }
         if do_connect_ovpn {
             self.persist();
@@ -9284,9 +9385,7 @@ impl NightfeedApp {
                     let _ = open::that(store::logs_dir());
                 }
                 if soft_btn(ui, "Refresh").clicked() {
-                    let (p, t) = read_latest_log_tail(400);
-                    self.log_path = p;
-                    self.log_text = t;
+                    self.reload_logs_async(ui.ctx());
                 }
                 ui.add(input_singleline(
                     &mut self.log_filter,
@@ -9318,6 +9417,8 @@ impl NightfeedApp {
 
 impl Drop for NightfeedApp {
     fn drop(&mut self) {
+        // Flush the latest in-memory library/settings synchronously on exit
+        let _ = save_app_data(&self.data);
         self.mcp.stop();
         self.live_tv.stop();
         self.telegram.stop();

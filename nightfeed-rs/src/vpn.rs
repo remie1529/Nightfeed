@@ -1433,6 +1433,35 @@ impl VpnManager {
         g.status.openvpn_version = ver;
     }
 
+    /// Non-blocking disconnect for UI buttons (runs SIGTERM + wait off the UI thread).
+    pub fn disconnect_async(&self) {
+        let (pid, mgmt) = {
+            let mut g = self.inner.lock().unwrap();
+            g.generation += 1;
+            let pid = g.pid.take();
+            let mgmt = g.mgmt.take();
+            g.status.state = VpnConnectionState::Disconnected;
+            g.status.bind_address = None;
+            g.status.bind_if_index = None;
+            g.status.bind_device_name = None;
+            g.status.kill_switch = g.status.enabled && g.status.require_for_torrents;
+            g.status.message = if g.status.kill_switch {
+                "Disconnected (kill switch active)".into()
+            } else {
+                "Disconnected".into()
+            };
+            (pid, mgmt)
+        };
+        if pid.is_some() || mgmt.is_some() {
+            self.rt.spawn_blocking(move || {
+                stop_openvpn_gracefully(mgmt, pid);
+                clear_mgmt_state_files();
+            });
+        } else {
+            self.rt.spawn_blocking(clear_mgmt_state_files);
+        }
+    }
+
     pub fn disconnect(&self) {
         let (pid, mgmt) = {
             let mut g = self.inner.lock().unwrap();

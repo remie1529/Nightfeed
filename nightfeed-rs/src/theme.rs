@@ -510,7 +510,7 @@ pub fn badge_colors(kind: &str) -> (Color32, Color32, Color32) {
             Color32::from_rgb(42, 21, 23),
             Color32::from_rgb(92, 43, 47),
         ),
-        "aired" | "info" => (
+        "aired" | "info" | "queued" => (
             INFO_BLUE,
             Color32::from_rgb(20, 31, 43),
             Color32::from_rgb(40, 66, 94),

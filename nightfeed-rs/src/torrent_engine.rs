@@ -57,10 +57,13 @@ pub enum EngineEvent {
     },
 }
 
+const MAX_CONCURRENT_DOWNLOADS: usize = 3;
+
 struct ActiveJob {
     item: DownloadItem,
     rqbit_id: Option<usize>,
     handle: Option<Arc<ManagedTorrent>>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
     target: DownloadTarget,
     quality: QualityRules,
     candidates: Vec<TorrentCandidate>,
@@ -222,6 +225,8 @@ pub struct TorrentEngine {
     rt: Handle,
     jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
     session_state: Arc<Mutex<SessionState>>,
+    session_init_lock: Arc<tokio::sync::Mutex<()>>,
+    download_slots: Arc<tokio::sync::Semaphore>,
     ev_tx: mpsc::UnboundedSender<EngineEvent>,
 }
 
@@ -321,6 +326,8 @@ impl TorrentEngine {
                 bound_device: None,
                 egress: None,
             })),
+            session_init_lock: Arc::new(tokio::sync::Mutex::new(())),
+            download_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             ev_tx,
         };
         engine.start_stats_loop();
@@ -343,6 +350,19 @@ impl TorrentEngine {
         settings: &AppSettings,
         bind_device: Option<String>,
     ) -> Result<Arc<Session>> {
+        // Fast path: reuse existing matching session without waiting on init lock.
+        {
+            let g = self.session_state.lock().unwrap();
+            if let Some(ref s) = g.session {
+                if g.bound_device == bind_device {
+                    return Ok(s.clone());
+                }
+            }
+        }
+
+        // Serialize session creation so simultaneous auto-hunt downloads never race to open
+        // multiple librqbit sessions / DHT sockets at once.
+        let _init_guard = self.session_init_lock.lock().await;
         {
             let g = self.session_state.lock().unwrap();
             if let Some(ref s) = g.session {
@@ -375,6 +395,10 @@ impl TorrentEngine {
             bind_device_name: bind_device.clone(),
             ipv4_only: vpn_bound,
             disable_local_service_discovery: vpn_bound,
+            dht: Some(librqbit::DhtSessionConfig {
+                persistence: None,
+                ..Default::default()
+            }),
             trackers: default_trackers(),
             persistence: None,
             ratelimits: LimitsConfig {
@@ -541,7 +565,7 @@ impl TorrentEngine {
             upload_speed: 0.0,
             num_peers: 0,
             num_seeders: 0,
-            status: "metadata".into(),
+            status: "queued".into(),
             save_path: work_dir.to_string_lossy().to_string(),
             magnet: req.magnet.clone(),
             error: None,
@@ -557,6 +581,7 @@ impl TorrentEngine {
                     item: item.clone(),
                     rqbit_id: None,
                     handle: None,
+                    permit: None,
                     target: req.target.clone(),
                     quality: req.quality.clone(),
                     candidates: req.candidates.clone(),
@@ -569,6 +594,21 @@ impl TorrentEngine {
 
         let engine = self.clone();
         self.rt.spawn(async move {
+            // Queue up to MAX_CONCURRENT_DOWNLOADS (3) active torrents at once (matches Electron).
+            let Ok(permit) = engine.download_slots.clone().acquire_owned().await else {
+                return;
+            };
+            {
+                let mut g = engine.jobs.lock().unwrap();
+                let Some(job) = g.get_mut(&id) else {
+                    // Job was cancelled while waiting in queue.
+                    return;
+                };
+                job.permit = Some(permit);
+                job.item.status = "metadata".into();
+            }
+            engine.emit_snapshot();
+
             let sess = match engine.get_or_create_session(&settings, bind_device).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -693,6 +733,8 @@ impl TorrentEngine {
             if let Some(job) = g.get_mut(id) {
                 job.item.status = "error".into();
                 job.item.error = Some(err);
+                // Release active download slot so the next queued torrent starts immediately.
+                job.permit = None;
             }
         }
         self.emit_snapshot();
@@ -824,39 +866,50 @@ impl TorrentEngine {
                     let Some(mut job) = job else {
                         continue;
                     };
+                    // Drop the semaphore slot immediately so the next queued torrent can start
+                    // while this finished video moves across drives on a blocking worker thread.
+                    job.permit = None;
                     let sess_opt = session_state.lock().unwrap().session.clone();
-                    if let (Some(sess), Some(rid)) = (sess_opt, job.rqbit_id) {
-                        let _ = sess.delete(librqbit::api::TorrentIdOrHash::Id(rid), false).await;
-                    }
-                    // Locate downloaded video file inside work_dir
-                    let src = job
-                        .selected_file_rel
-                        .as_ref()
-                        .map(|rel| job.work_dir.join(rel))
-                        .filter(|p| p.is_file())
-                        .or_else(|| find_largest_video_in(&job.work_dir));
-
-                    if let Some(src_path) = src {
-                        let ext = src_path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("mkv");
-                        let dest = build_dest_path(&job.target, ext);
-                        if let Err(e) = move_file_cross_device(&src_path, &dest) {
-                            append_log("download", &format!("Move failed: {}", e));
-                        } else {
-                            let _ = fs::remove_dir_all(&job.work_dir);
-                            job.item.status = "done".into();
-                            job.item.progress = 1.0;
-                            job.item.download_speed = 0.0;
-                            job.item.save_path = dest.to_string_lossy().to_string();
-                            append_log("download", &format!("Completed: {}", dest.display()));
-                            let _ = ev_tx.send(EngineEvent::Completed {
-                                item: job.item,
-                                dest_path: dest.to_string_lossy().to_string(),
-                            });
+                    let ev_tx_c = ev_tx.clone();
+                    tokio::spawn(async move {
+                        if let (Some(sess), Some(rid)) = (sess_opt, job.rqbit_id) {
+                            let _ = sess.delete(librqbit::api::TorrentIdOrHash::Id(rid), false).await;
                         }
-                    }
+                        let moved = tokio::task::spawn_blocking(move || {
+                            let src = job
+                                .selected_file_rel
+                                .as_ref()
+                                .map(|rel| job.work_dir.join(rel))
+                                .filter(|p| p.is_file())
+                                .or_else(|| find_largest_video_in(&job.work_dir));
+                            if let Some(src_path) = src {
+                                let ext = src_path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .unwrap_or("mkv");
+                                let dest = build_dest_path(&job.target, ext);
+                                if let Err(e) = move_file_cross_device(&src_path, &dest) {
+                                    append_log("download", &format!("Move failed: {}", e));
+                                    return None;
+                                }
+                                let _ = fs::remove_dir_all(&job.work_dir);
+                                job.item.status = "done".into();
+                                job.item.progress = 1.0;
+                                job.item.download_speed = 0.0;
+                                job.item.save_path = dest.to_string_lossy().to_string();
+                                append_log("download", &format!("Completed: {}", dest.display()));
+                                Some((job.item, dest.to_string_lossy().to_string()))
+                            } else {
+                                None
+                            }
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some((item, dest_path)) = moved {
+                            let _ = ev_tx_c.send(EngineEvent::Completed { item, dest_path });
+                        }
+                    });
                     changed = true;
                 }
 
