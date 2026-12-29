@@ -132,6 +132,8 @@ pub struct AppSettings {
     pub movie_library_roots: Vec<String>,
     #[serde(default)]
     pub process_folder: String,
+    #[serde(default = "default_30")]
+    pub min_free_space_gb: u64,
     #[serde(default = "default_1080p")]
     pub default_resolution: String,
     #[serde(default = "default_1080p")]
@@ -334,6 +336,9 @@ fn default_500() -> u64 {
 fn default_2000() -> u64 {
     2000
 }
+fn default_30() -> u64 {
+    30
+}
 fn default_refresh() -> u64 {
     60
 }
@@ -388,6 +393,7 @@ impl Default for AppSettings {
             movie_library_root: String::new(),
             movie_library_roots: Vec::new(),
             process_folder: String::new(),
+            min_free_space_gb: 30,
             default_resolution: default_1080p(),
             default_movie_resolution: default_1080p(),
             minimum_resolution: default_720p(),

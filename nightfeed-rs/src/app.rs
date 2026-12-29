@@ -4,6 +4,7 @@ use crate::hunt::{self, pick_next_candidate, tried_episode_key, tried_movie_key}
 use crate::imdb;
 use crate::live_tv::{self, LiveTvManager};
 use crate::mcp::{self, McpEvent, McpManager};
+use crate::nfo;
 use crate::poster_cache::PosterCache;
 use crate::search::{self, filter_quality_results, summarize_auto_rejects};
 use crate::store::{
@@ -256,6 +257,8 @@ pub struct NightfeedApp {
     hunt_was_quiet: bool,
     refresh_was_quiet: bool,
     startup_hunt_done: bool,
+    pending_restore_downloads: Vec<DownloadItem>,
+    last_dl_persist: std::time::Instant,
     started_at: std::time::Instant,
     last_scheduled_cycle: std::time::Instant,
 
@@ -475,6 +478,19 @@ impl NightfeedApp {
             });
         }
 
+        let pending_restore_downloads: Vec<DownloadItem> = data
+            .downloads
+            .iter()
+            .filter(|d| {
+                !d.magnet.trim().is_empty()
+                    && matches!(
+                        d.status.as_str(),
+                        "downloading" | "queued" | "paused" | "metadata"
+                    )
+            })
+            .cloned()
+            .collect();
+
         append_log(
             "app",
             &format!(
@@ -530,6 +546,8 @@ impl NightfeedApp {
             hunt_was_quiet: false,
             refresh_was_quiet: false,
             startup_hunt_done: false,
+            pending_restore_downloads,
+            last_dl_persist: std::time::Instant::now(),
             started_at: std::time::Instant::now(),
             last_scheduled_cycle: std::time::Instant::now(),
             calendar_week_offset: 0,
@@ -677,7 +695,31 @@ impl NightfeedApp {
         while let Ok(ev) = self.engine_rx.try_recv() {
             match ev {
                 EngineEvent::Updated(list) => {
+                    let prev_len = self.live_downloads.len();
+                    let prev_statuses: Vec<(String, String)> = self
+                        .live_downloads
+                        .iter()
+                        .map(|d| (d.id.clone(), d.status.clone()))
+                        .collect();
                     self.live_downloads = list;
+                    let persistable: Vec<DownloadItem> = self
+                        .live_downloads
+                        .iter()
+                        .filter(|d| !matches!(d.status.as_str(), "done" | "error"))
+                        .cloned()
+                        .collect();
+                    let state_changed = prev_len != self.live_downloads.len()
+                        || prev_statuses
+                            != self
+                                .live_downloads
+                                .iter()
+                                .map(|d| (d.id.clone(), d.status.clone()))
+                                .collect::<Vec<_>>();
+                    self.data.downloads = persistable;
+                    if state_changed || self.last_dl_persist.elapsed().as_secs() >= 15 {
+                        self.last_dl_persist = std::time::Instant::now();
+                        let _ = self.save_tx.send(self.data.clone());
+                    }
                     self.telegram.update_snapshot(
                         self.data.settings.clone(),
                         self.data.shows.clone(),
@@ -693,21 +735,71 @@ impl NightfeedApp {
                         self.data.telegram_requests.clone(),
                     );
                 }
-                EngineEvent::Completed { item, dest_path } => {
+                EngineEvent::Completed {
+                    item,
+                    dest_path,
+                    probed_resolution,
+                } => {
                     if item.kind.as_deref() == Some("movie") {
                         if let Some(mid) = item.movie_id {
                             if let Some(m) = self.data.movies.iter_mut().find(|x| x.tmdb_id == mid) {
                                 m.status = "downloaded".into();
                                 m.local_path = Some(dest_path.clone());
+                                if let Some(ref res) = probed_resolution {
+                                    m.downloaded_resolution = Some(res.clone());
+                                }
                             }
                         }
-                    } else if let Some(s) = self.data.shows.iter_mut().find(|x| x.tmdb_id == item.show_id) {
+                    } else if let Some(s) =
+                        self.data.shows.iter_mut().find(|x| x.tmdb_id == item.show_id)
+                    {
+                        if let Some(ref res) = probed_resolution {
+                            self.data.episode_resolutions.insert(
+                                episode_key(item.show_id, item.season_number, item.episode_number),
+                                res.clone(),
+                            );
+                            for se in &mut s.seasons {
+                                if se.season_number == item.season_number {
+                                    if let Some(ep) = se
+                                        .episodes
+                                        .iter_mut()
+                                        .find(|e| e.episode_number == item.episode_number)
+                                    {
+                                        ep.downloaded_resolution = Some(res.clone());
+                                    }
+                                }
+                            }
+                        }
                         refresh_show_local_statuses(
                             s,
                             &self.data.settings,
                             &self.data.episode_overrides,
                         );
                     }
+                    // Record completion in shared Electron/Rust `downloadHistory` (capped at 400 entries)
+                    let hist_entry = serde_json::json!({
+                        "at": Utc::now().to_rfc3339(),
+                        "title": item.name,
+                        "kind": item.kind.as_deref().unwrap_or("episode"),
+                        "showId": item.show_id,
+                        "movieId": item.movie_id,
+                        "season": item.season_number,
+                        "episode": item.episode_number,
+                        "resolution": probed_resolution,
+                    });
+                    let hist_arr = self
+                        .data
+                        .extra
+                        .entry("downloadHistory".to_string())
+                        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                    if let Some(arr) = hist_arr.as_array_mut() {
+                        arr.push(hist_entry);
+                        if arr.len() > 400 {
+                            let excess = arr.len() - 400;
+                            arr.drain(0..excess);
+                        }
+                    }
+                    self.data.downloads.retain(|d| d.id != item.id);
                     self.persist();
                     self.set_toast(format!("Downloaded: {}", item.name), false);
 
@@ -749,10 +841,32 @@ impl NightfeedApp {
                             entry.push(h.clone());
                         }
                     }
+                    if entry.len() > 120 {
+                        let excess = entry.len() - 120;
+                        entry.drain(0..excess);
+                    }
                     let tried_set: HashSet<String> =
                         entry.iter().map(|h| h.to_ascii_lowercase()).collect();
                     let next_tried = entry.clone();
                     self.persist();
+
+                    // Stop retrying immediately if user marked this episode Ignored
+                    let ignored_now = match &target {
+                        DownloadTarget::Episode {
+                            show,
+                            season,
+                            episode,
+                            ..
+                        } => {
+                            let ek = episode_key(show.tmdb_id, *season, *episode);
+                            self.data.episode_overrides.get(&ek).map(|s| s.as_str())
+                                == Some("ignored")
+                        }
+                        DownloadTarget::Movie { .. } => false,
+                    };
+                    if ignored_now {
+                        continue;
+                    }
 
                     if let Some(next) = pick_next_candidate(&candidates, &tried_set, &item.magnet) {
                         self.set_toast(
@@ -765,6 +879,7 @@ impl NightfeedApp {
                             quality,
                             candidates,
                             tried_hashes: next_tried,
+                            resume_work_dir: None,
                         });
                     } else {
                         self.set_toast(
@@ -803,6 +918,14 @@ impl NightfeedApp {
                             &self.data.settings,
                             &self.data.episode_overrides,
                         );
+                        // Backfill tvshow.nfo for existing show folder off the UI thread (matches Electron)
+                        {
+                            let s_nfo = s.clone();
+                            let settings_nfo = self.data.settings.clone();
+                            self.rt.spawn_blocking(move || {
+                                let _ = nfo::ensure_tvshow_nfo(&s_nfo, &settings_nfo);
+                            });
+                        }
                         let id = s.tmdb_id;
                         let name = s.name.clone();
                         if policy == AddShowPolicy::Future {
@@ -1341,6 +1464,7 @@ impl NightfeedApp {
                                     quality,
                                     candidates: Vec::new(),
                                     tried_hashes: Vec::new(),
+                                    resume_work_dir: None,
                                 });
                             }
                         } else {
@@ -1395,6 +1519,7 @@ impl NightfeedApp {
                                     quality,
                                     candidates: Vec::new(),
                                     tried_hashes: Vec::new(),
+                                    resume_work_dir: None,
                                 });
                             }
                         } else {
@@ -1579,6 +1704,7 @@ impl NightfeedApp {
                         quality: rules,
                         candidates,
                         tried_hashes: tried_list,
+                        resume_work_dir: None,
                     });
                     self.set_toast(format!("Started: {}", best.title), false);
                     self.tab = Tab::Downloads;
@@ -1637,6 +1763,7 @@ impl NightfeedApp {
                         quality: rules,
                         candidates,
                         tried_hashes: tried_list,
+                        resume_work_dir: None,
                     });
                     self.set_toast(format!("Started: {}", best.title), false);
                     self.tab = Tab::Downloads;
@@ -1769,6 +1896,88 @@ impl NightfeedApp {
 
     /// Automatic startup & periodic library refresh + auto-hunt scheduler (matches Electron).
     fn tick_scheduler(&mut self, ctx: &egui::Context) {
+        // 0. Restore persisted incomplete downloads from previous session once VPN is ready (matches Electron)
+        if !self.pending_restore_downloads.is_empty() && !self.vpn.kill_switch_active() {
+            let to_restore = std::mem::take(&mut self.pending_restore_downloads);
+            let mut resumed = 0usize;
+            for d in to_restore {
+                let resume_dir = if !d.save_path.trim().is_empty()
+                    && std::path::Path::new(d.save_path.trim()).is_dir()
+                {
+                    Some(PathBuf::from(d.save_path.trim()))
+                } else {
+                    None
+                };
+                if d.kind.as_deref() == Some("movie") {
+                    let mid = d.movie_id.unwrap_or(d.show_id);
+                    if let Some(movie) = self.data.movies.iter().find(|m| m.tmdb_id == mid).cloned()
+                    {
+                        let root = self
+                            .data
+                            .settings
+                            .movie_library_roots
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| self.data.settings.movie_library_root.clone());
+                        if !root.trim().is_empty() {
+                            let rules =
+                                QualityRules::for_movie(&self.data.settings, Some(&movie));
+                            self.launch_download_request(StartDownloadRequest {
+                                magnet: d.magnet,
+                                target: DownloadTarget::Movie {
+                                    movie,
+                                    movie_root: root,
+                                },
+                                quality: rules,
+                                candidates: Vec::new(),
+                                tried_hashes: d.tried_info_hashes,
+                                resume_work_dir: resume_dir,
+                            });
+                            resumed += 1;
+                        }
+                    }
+                } else if let Some(show) =
+                    self.data.shows.iter().find(|s| s.tmdb_id == d.show_id).cloned()
+                {
+                    let root = self
+                        .data
+                        .settings
+                        .library_roots
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| self.data.settings.library_root.clone());
+                    if !root.trim().is_empty() {
+                        let rules = QualityRules::for_episode(&self.data.settings, Some(&show));
+                        self.launch_download_request(StartDownloadRequest {
+                            magnet: d.magnet,
+                            target: DownloadTarget::Episode {
+                                show,
+                                season: d.season_number,
+                                episode: d.episode_number,
+                                episode_title: d.episode_title,
+                                library_root: root,
+                            },
+                            quality: rules,
+                            candidates: Vec::new(),
+                            tried_hashes: d.tried_info_hashes,
+                            resume_work_dir: resume_dir,
+                        });
+                        resumed += 1;
+                    }
+                }
+            }
+            if resumed > 0 {
+                append_log(
+                    "download",
+                    &format!("Restored {} persisted download(s) from last session", resumed),
+                );
+                self.set_toast(
+                    format!("Resumed {} download(s) from last session", resumed),
+                    false,
+                );
+            }
+        }
+
         // 1. One-time startup auto-hunt once app has settled (~15s) and VPN (if enabled) is up.
         if !self.startup_hunt_done {
             let elapsed = self.started_at.elapsed().as_secs();
@@ -1952,6 +2161,7 @@ impl NightfeedApp {
                     let ov_ref = overrides_arc.clone();
                     tokio::task::spawn_blocking(move || {
                         store::refresh_show_local_statuses_with_index(&mut s, &ov_ref, &idx_ref);
+                        let _ = nfo::ensure_tvshow_nfo_with_index(&s, &idx_ref);
                         s
                     })
                     .await
@@ -3271,6 +3481,7 @@ impl NightfeedApp {
                             quality,
                             candidates,
                             tried_hashes: Vec::new(),
+                            resume_work_dir: None,
                         });
                         self.set_toast(format!("Started: {}", pick.title), false);
                         close_panel = true;
@@ -3299,6 +3510,7 @@ impl NightfeedApp {
                             quality,
                             candidates,
                             tried_hashes: Vec::new(),
+                            resume_work_dir: None,
                         });
                         self.set_toast(format!("Started: {}", pick.title), false);
                         close_panel = true;
@@ -7642,7 +7854,7 @@ impl NightfeedApp {
                                     section_card(
                                         ui,
                                         "TV Library Roots",
-                                        Some("The top folder is used for new shows. Existing season folders in any listed library are automatically reused."),
+                                        Some("New shows and new seasons save to the top (Default) library. Existing seasons on other libraries are reused unless that drive drops below the free space limit below."),
                                         None,
                                         |ui| {
                                             if self.data.settings.library_roots.is_empty()
@@ -7856,6 +8068,35 @@ impl NightfeedApp {
                                                     }
                                                 }
                                             }
+                                        },
+                                    );
+
+                                    section_card(
+                                        ui,
+                                        "Low Free Space Safeguard",
+                                        Some("When a secondary library drive holding an existing season or movie drops below this free space threshold, new downloads automatically save to the top (Default) library instead."),
+                                        None,
+                                        |ui| {
+                                            setting_row(
+                                                ui,
+                                                "Minimum free disk space (GB)",
+                                                Some("Default 30 GB. Set to 0 to disable the free space check."),
+                                                |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        if num_edit_u64(
+                                                            ui,
+                                                            "settings_min_free_space_gb",
+                                                            &mut self.data.settings.min_free_space_gb,
+                                                            0,
+                                                            10_000,
+                                                            96.0,
+                                                        ) {
+                                                            self.settings_dirty = true;
+                                                        }
+                                                        ui.label(text_dim("GB", 12.5));
+                                                    });
+                                                },
+                                            );
                                         },
                                     );
 

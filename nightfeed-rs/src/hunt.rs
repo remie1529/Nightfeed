@@ -1,12 +1,13 @@
 use crate::search::{
-    extract_info_hash, filter_quality_results, search_episode_torrents, search_movie_torrents,
-    summarize_auto_rejects,
+    detect_resolution, extract_info_hash, filter_quality_results, resolution_rank,
+    search_episode_torrents, search_movie_torrents, summarize_auto_rejects,
 };
 use crate::store::{append_log, scan_all_local_statuses};
 use crate::torrent_engine::{DownloadTarget, StartDownloadRequest};
 use crate::types::{AppData, Episode, QualityRules, TorrentCandidate};
 use chrono::{DateTime, Local, Utc};
 use std::collections::HashSet;
+use std::path::Path;
 
 pub fn tried_episode_key(show_id: i64, season: i32, episode: i32) -> String {
     format!("ep:{}:{}:{}", show_id, season, episode)
@@ -40,6 +41,23 @@ pub fn pick_next_candidate(
         return Some(c.clone());
     }
     None
+}
+
+/// Resolve known resolution from stored `downloaded_resolution` (ffprobe) or filename.
+fn known_local_resolution(stored: Option<&str>, local_path: Option<&str>) -> Option<String> {
+    if let Some(s) = stored.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_string());
+    }
+    local_path
+        .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+        .and_then(detect_resolution)
+}
+
+/// True when an already-downloaded file has a known resolution strictly lower than `preferred`.
+fn needs_quality_upgrade(current_res: Option<&str>, preferred: &str) -> bool {
+    let cur_rank = resolution_rank(current_res);
+    let pref_rank = resolution_rank(Some(preferred));
+    cur_rank > 0 && cur_rank < pref_rank
 }
 
 /// Returns true if an episode has aired AND passed `auto_download_delay_minutes` (when an
@@ -199,6 +217,7 @@ pub async fn plan_auto_hunt(
                             quality: rules.clone(),
                             candidates,
                             tried_hashes: tried_list,
+                            resume_work_dir: None,
                         });
                     } else if results.is_empty() {
                         append_log(
@@ -227,18 +246,117 @@ pub async fn plan_auto_hunt(
         }
     }
 
+    // Quality upgrade hunting for already-downloaded TV episodes below preferred resolution
+    if !tv_root.trim().is_empty() && intents.len() < max_per_run {
+        'upgrade_shows: for show in &data.shows {
+            if show.monitored == Some(false) {
+                continue;
+            }
+            let rules = QualityRules::for_episode(settings, Some(show));
+            for season in &show.seasons {
+                for ep in &season.episodes {
+                    if intents.len() >= max_per_run {
+                        break 'upgrade_shows;
+                    }
+                    if ep.status != "downloaded" {
+                        continue;
+                    }
+                    let cur_res = known_local_resolution(
+                        ep.downloaded_resolution.as_deref(),
+                        ep.local_path.as_deref(),
+                    );
+                    if !needs_quality_upgrade(cur_res.as_deref(), &rules.preferred) {
+                        continue;
+                    }
+                    if busy_episodes.contains(&(show.tmdb_id, ep.season_number, ep.episode_number)) {
+                        continue;
+                    }
+                    let tkey = tried_episode_key(show.tmdb_id, ep.season_number, ep.episode_number);
+                    let tried_list = data.tried_torrents.get(&tkey).cloned().unwrap_or_default();
+                    let tried_set: HashSet<String> =
+                        tried_list.iter().map(|h| h.to_ascii_lowercase()).collect();
+
+                    let results = search_episode_torrents(
+                        settings,
+                        &show.name,
+                        ep.season_number,
+                        ep.episode_number,
+                        &rules.preferred,
+                        show.imdb_id.as_deref(),
+                    )
+                    .await;
+                    let untried: Vec<_> = results
+                        .iter()
+                        .filter(|r| !tried_set.contains(&r.info_hash))
+                        .cloned()
+                        .collect();
+                    let healthy = filter_quality_results(&untried, false, &rules, true);
+                    if let Some(best) = healthy.first() {
+                        append_log(
+                            "hunt",
+                            &format!(
+                                "Planned episode upgrade: {} S{:02}E{:02} ({} -> {}) via {} ({} seeds)",
+                                show.name,
+                                ep.season_number,
+                                ep.episode_number,
+                                cur_res.as_deref().unwrap_or("?"),
+                                rules.preferred,
+                                best.title,
+                                best.seeders
+                            ),
+                        );
+                        let candidates = healthy
+                            .iter()
+                            .map(|r| TorrentCandidate {
+                                magnet: r.magnet.clone(),
+                                info_hash: Some(r.info_hash.clone()),
+                                title: Some(r.title.clone()),
+                            })
+                            .collect();
+                        intents.push(StartDownloadRequest {
+                            magnet: best.magnet.clone(),
+                            target: DownloadTarget::Episode {
+                                show: show.clone(),
+                                season: ep.season_number,
+                                episode: ep.episode_number,
+                                episode_title: ep.name.clone(),
+                                library_root: tv_root.clone(),
+                            },
+                            quality: rules.clone(),
+                            candidates,
+                            tried_hashes: tried_list,
+                            resume_work_dir: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     if !movie_root.trim().is_empty() && intents.len() < max_per_run {
         for movie in &data.movies {
             if intents.len() >= max_per_run {
                 break;
             }
-            if movie.monitored == Some(false) || movie.status == "downloaded" {
-                continue;
-            }
-            if busy_movies.contains(&movie.tmdb_id) {
+            if movie.monitored == Some(false) {
                 continue;
             }
             let rules = QualityRules::for_movie(settings, Some(movie));
+            let is_upgrade = if movie.status == "downloaded" {
+                let cur_res = known_local_resolution(
+                    movie.downloaded_resolution.as_deref(),
+                    movie.local_path.as_deref(),
+                );
+                if !needs_quality_upgrade(cur_res.as_deref(), &rules.preferred) {
+                    continue;
+                }
+                true
+            } else {
+                false
+            };
+            if busy_movies.contains(&movie.tmdb_id) {
+                continue;
+            }
             let tkey = tried_movie_key(movie.tmdb_id);
             let tried_list = data.tried_torrents.get(&tkey).cloned().unwrap_or_default();
             let tried_set: HashSet<String> =
@@ -258,13 +376,16 @@ pub async fn plan_auto_hunt(
                 .cloned()
                 .collect();
             let tried_skipped = results.len().saturating_sub(untried.len());
-            let healthy = filter_quality_results(&untried, true, &rules, false);
+            let healthy = filter_quality_results(&untried, true, &rules, is_upgrade);
             if let Some(best) = healthy.first() {
                 append_log(
                     "hunt",
                     &format!(
-                        "Planned movie: {} -> {} ({} seeds)",
-                        movie.title, best.title, best.seeders
+                        "Planned movie{}: {} -> {} ({} seeds)",
+                        if is_upgrade { " upgrade" } else { "" },
+                        movie.title,
+                        best.title,
+                        best.seeders
                     ),
                 );
                 let candidates = healthy
@@ -284,8 +405,9 @@ pub async fn plan_auto_hunt(
                     quality: rules,
                     candidates,
                     tried_hashes: tried_list,
+                    resume_work_dir: None,
                 });
-            } else if !results.is_empty() {
+            } else if !is_upgrade && !results.is_empty() {
                 let summary = summarize_auto_rejects(&untried, true, &rules, false, tried_skipped);
                 append_log(
                     "hunt",
@@ -353,5 +475,22 @@ mod tests {
         assert!(episode_ready_for_hunt(&show.seasons[0].episodes[0], &today, 0));
         assert_eq!(show.seasons[0].episodes[1].status, "ignored");
         assert!(!episode_ready_for_hunt(&show.seasons[0].episodes[1], &today, 0));
+    }
+
+    #[test]
+    fn quality_upgrade_check_only_upgrades_known_lower_resolution() {
+        assert!(needs_quality_upgrade(Some("720p"), "1080p"));
+        assert!(needs_quality_upgrade(Some("1080p"), "2160p"));
+        assert!(!needs_quality_upgrade(Some("1080p"), "1080p"));
+        assert!(!needs_quality_upgrade(Some("2160p"), "1080p"));
+        assert!(!needs_quality_upgrade(None, "1080p"));
+        assert_eq!(
+            known_local_resolution(None, Some("F:\\TV\\Show - S01E01 720p.mkv")).as_deref(),
+            Some("720p")
+        );
+        assert_eq!(
+            known_local_resolution(Some("1080p"), Some("F:\\TV\\Show - S01E01 720p.mkv")).as_deref(),
+            Some("1080p")
+        );
     }
 }

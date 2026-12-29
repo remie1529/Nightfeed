@@ -7,6 +7,7 @@ mod hunt;
 mod imdb;
 mod live_tv;
 mod mcp;
+mod nfo;
 mod poster_cache;
 mod search;
 mod store;

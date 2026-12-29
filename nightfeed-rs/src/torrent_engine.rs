@@ -1,5 +1,12 @@
-use crate::search::{check_metadata_quality, extract_info_hash};
-use crate::store::{append_log, sanitize_name};
+use crate::live_tv::{detect_ffmpeg, resolve_ffprobe};
+use crate::nfo;
+use crate::search::{
+    check_metadata_quality, detect_resolution, extract_info_hash, meets_min_resolution,
+};
+use crate::store::{
+    append_log, resolve_episode_save_dir, resolve_movie_save_dir, sanitize_name,
+    sanitize_name_compact,
+};
 use crate::types::{AppSettings, DownloadItem, Movie, QualityRules, Show, TorrentCandidate};
 use anyhow::Result;
 use librqbit::limits::LimitsConfig;
@@ -9,12 +16,18 @@ use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 const VALID_VIDEO_EXTS: &[&str] = &["mkv", "mp4", "avi", "m4v", "wmv", "ts", "mov", "webm"];
 const BAD_EXTS: &[&str] = &["exe", "msi", "bat", "cmd", "scr", "com", "vbs", "ps1", "lnk"];
+const STUCK_NO_PROGRESS_SECS: u64 = 60 * 60; // 60 minutes without >= 1 KiB progress -> abandon & try next
 
 #[derive(Debug, Clone)]
 pub enum DownloadTarget {
@@ -38,6 +51,8 @@ pub struct StartDownloadRequest {
     pub quality: QualityRules,
     pub candidates: Vec<TorrentCandidate>,
     pub tried_hashes: Vec<String>,
+    /// Optional existing staging folder to reuse when resuming a persisted download after restart.
+    pub resume_work_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +61,7 @@ pub enum EngineEvent {
     Completed {
         item: DownloadItem,
         dest_path: String,
+        probed_resolution: Option<String>,
     },
     Rejected {
         item: DownloadItem,
@@ -66,9 +82,12 @@ struct ActiveJob {
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     target: DownloadTarget,
     quality: QualityRules,
+    settings: AppSettings,
     candidates: Vec<TorrentCandidate>,
     work_dir: PathBuf,
     selected_file_rel: Option<String>,
+    last_progress_bytes: u64,
+    last_progress_at: Instant,
 }
 
 struct SessionState {
@@ -251,7 +270,7 @@ fn is_sample(name: &str) -> bool {
     lower.contains("sample") || lower.contains("trailer")
 }
 
-fn build_dest_path(target: &DownloadTarget, ext: &str) -> PathBuf {
+fn build_dest_path(target: &DownloadTarget, settings: &AppSettings, ext: &str) -> PathBuf {
     match target {
         DownloadTarget::Episode {
             show,
@@ -260,59 +279,136 @@ fn build_dest_path(target: &DownloadTarget, ext: &str) -> PathBuf {
             episode_title,
             library_root,
         } => {
-            let show_dir = if let Some(ref lp) = show.library_path {
-                if !lp.trim().is_empty() {
-                    PathBuf::from(lp)
-                } else {
-                    PathBuf::from(library_root).join(sanitize_name(&show.name))
-                }
-            } else {
-                PathBuf::from(library_root).join(sanitize_name(&show.name))
-            };
-            let season_dir = show_dir.join(format!("Season {}", season));
-            let ep_clean = sanitize_name(episode_title);
+            let (_show_dir, season_dir) =
+                resolve_episode_save_dir(show, settings, *season, library_root);
+            let show_clean = sanitize_name_compact(&show.name);
+            let ep_clean = sanitize_name_compact(episode_title);
             let filename = if ep_clean.is_empty() || ep_clean == "Untitled" {
-                format!(
-                    "{} - S{:02}E{:02}.{}",
-                    sanitize_name(&show.name),
-                    season,
-                    episode,
-                    ext
-                )
+                format!("{} - S{:02}E{:02}.{}", show_clean, season, episode, ext)
             } else {
                 format!(
                     "{} - S{:02}E{:02} - {}.{}",
-                    sanitize_name(&show.name),
-                    season,
-                    episode,
-                    ep_clean,
-                    ext
+                    show_clean, season, episode, ep_clean, ext
                 )
             };
             season_dir.join(filename)
         }
         DownloadTarget::Movie { movie, movie_root } => {
-            let clean = sanitize_name(&movie.title);
+            let movie_dir = resolve_movie_save_dir(movie, settings, movie_root);
+            let clean = sanitize_name_compact(&movie.title);
             let folder = match movie.release_year {
                 Some(y) if y > 1800 => format!("{} ({})", clean, y),
                 _ => clean,
             };
-            PathBuf::from(movie_root)
-                .join(&folder)
-                .join(format!("{}.{}", folder, ext))
+            movie_dir.join(format!("{}.{}", folder, ext))
         }
     }
 }
 
-fn move_file_cross_device(src: &Path, dest: &Path) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+/// Probe real video height via `ffprobe` (matching Electron's `video-probe.ts`),
+/// falling back to filename resolution detection if `ffprobe` is unavailable.
+fn probe_video_resolution(video_path: &Path, settings: &AppSettings) -> Option<String> {
+    if let Some(ffprobe) =
+        detect_ffmpeg(&settings.live_tv_ffmpeg_path).and_then(|f| resolve_ffprobe(&f))
+    {
+        let mut cmd = std::process::Command::new(&ffprobe);
+        cmd.args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0:s=x",
+        ])
+        .arg(video_path);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(line) = text.lines().map(str::trim).find(|l| l.contains('x')) {
+                    let mut parts = line.split('x');
+                    let _w = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
+                    let h = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
+                    if let Some(height) = h {
+                        if height >= 1600 {
+                            return Some("2160p".into());
+                        } else if height >= 900 {
+                            return Some("1080p".into());
+                        } else if height >= 650 {
+                            return Some("720p".into());
+                        } else if height > 0 {
+                            return Some(format!("{}p", height));
+                        }
+                    }
+                }
+            }
+        }
     }
-    if fs::rename(src, dest).is_ok() {
+    video_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(detect_resolution)
+}
+
+/// Atomic safe file placement (mirrors Electron's `moveFileAsync`):
+/// when upgrading/replacing an existing file, stages `.nf-new-*`, backs up existing `.nf-bak-*`,
+/// swaps into place, and restores backup if the final rename fails.
+fn move_file_cross_device(src: &Path, dest: &Path) -> Result<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Invalid destination path"))?;
+    fs::create_dir_all(parent)?;
+
+    if !dest.exists() {
+        if fs::rename(src, dest).is_ok() {
+            return Ok(());
+        }
+        let tmp_name = format!(
+            ".nf-new-{}-{}",
+            chrono::Utc::now().timestamp_millis(),
+            dest.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("video")
+        );
+        let tmp_dest = parent.join(tmp_name);
+        fs::copy(src, &tmp_dest)?;
+        if let Err(e) = fs::rename(&tmp_dest, dest) {
+            let _ = fs::remove_file(&tmp_dest);
+            return Err(e.into());
+        }
+        let _ = fs::remove_file(src);
         return Ok(());
     }
-    fs::copy(src, dest)?;
-    let _ = fs::remove_file(src);
+
+    // Safe atomic replacement of an existing library file (e.g. quality upgrade)
+    let stamp = chrono::Utc::now().timestamp_millis();
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("video");
+    let staged_new = parent.join(format!(".nf-new-{}-{}", stamp, fname));
+    let backup_old = parent.join(format!(".nf-bak-{}-{}", stamp, fname));
+
+    if fs::rename(src, &staged_new).is_err() {
+        fs::copy(src, &staged_new)?;
+        let _ = fs::remove_file(src);
+    }
+
+    if let Err(e) = fs::rename(dest, &backup_old) {
+        let _ = fs::remove_file(&staged_new);
+        return Err(e.into());
+    }
+
+    if let Err(e) = fs::rename(&staged_new, dest) {
+        let _ = fs::rename(&backup_old, dest);
+        let _ = fs::remove_file(&staged_new);
+        return Err(e.into());
+    }
+
+    let _ = fs::remove_file(&backup_old);
     Ok(())
 }
 
@@ -541,12 +637,17 @@ impl TorrentEngine {
                 ),
             };
 
-        let work_base = if !settings.process_folder.trim().is_empty() {
-            PathBuf::from(&settings.process_folder)
-        } else {
-            std::env::temp_dir().join("nightfeed-rs-downloads")
+        let work_dir = match req.resume_work_dir {
+            Some(ref existing) if !existing.as_os_str().is_empty() => existing.clone(),
+            _ => {
+                let work_base = if !settings.process_folder.trim().is_empty() {
+                    PathBuf::from(&settings.process_folder)
+                } else {
+                    std::env::temp_dir().join("nightfeed-rs-downloads")
+                };
+                work_base.join(sanitize_name(&format!("nf-{}", id)))
+            }
         };
-        let work_dir = work_base.join(sanitize_name(&format!("nf-{}", id)));
         let hash = extract_info_hash(&req.magnet);
 
         let item = DownloadItem {
@@ -584,9 +685,12 @@ impl TorrentEngine {
                     permit: None,
                     target: req.target.clone(),
                     quality: req.quality.clone(),
+                    settings: settings.clone(),
                     candidates: req.candidates.clone(),
                     work_dir: work_dir.clone(),
                     selected_file_rel: None,
+                    last_progress_bytes: 0,
+                    last_progress_at: Instant::now(),
                 },
             );
         }
@@ -692,6 +796,24 @@ impl TorrentEngine {
                 return;
             }
 
+            // Early tvshow.nfo upsert as soon as an episode download begins (matches Electron)
+            if let DownloadTarget::Episode {
+                ref show,
+                season,
+                ref library_root,
+                ..
+            } = req.target
+            {
+                let show_c = show.clone();
+                let settings_c = settings.clone();
+                let root_c = library_root.clone();
+                tokio::task::spawn_blocking(move || {
+                    let (show_dir, _) =
+                        resolve_episode_save_dir(&show_c, &settings_c, season, &root_c);
+                    let _ = nfo::write_tvshow_nfo(&show_c, &show_dir);
+                });
+            }
+
             // Step 2: Start actual download selecting ONLY `best_idx`!
             let _ = fs::create_dir_all(&work_dir);
             let add_opts = AddTorrentOptions {
@@ -713,6 +835,8 @@ impl TorrentEngine {
                             job.selected_file_rel = Some(best_rel);
                             job.item.name = torrent_name;
                             job.item.status = "downloading".into();
+                            job.last_progress_bytes = 0;
+                            job.last_progress_at = Instant::now();
                         }
                     }
                     engine.emit_snapshot();
@@ -785,6 +909,7 @@ impl TorrentEngine {
             if let Some(job) = g.get_mut(id) {
                 job.item.status = "downloading".into();
                 job.item.error = None;
+                job.last_progress_at = Instant::now();
                 job.handle.clone()
             } else {
                 None
@@ -822,6 +947,7 @@ impl TorrentEngine {
             loop {
                 tokio::time::sleep(Duration::from_millis(1200)).await;
                 let mut completed_ids: Vec<String> = Vec::new();
+                let mut stalled_ids: Vec<String> = Vec::new();
                 let mut changed = false;
                 {
                     let mut g = jobs.lock().unwrap();
@@ -854,10 +980,55 @@ impl TorrentEngine {
                         job.item.download_speed = dl_bps;
                         job.item.upload_speed = ul_bps;
                         job.item.num_peers = peers;
+                        if st.progress_bytes >= job.last_progress_bytes.saturating_add(1024) {
+                            job.last_progress_bytes = st.progress_bytes;
+                            job.last_progress_at = Instant::now();
+                        }
                         changed = true;
                         if st.finished {
                             completed_ids.push(id.clone());
+                        } else if job.last_progress_at.elapsed().as_secs() >= STUCK_NO_PROGRESS_SECS {
+                            stalled_ids.push(id.clone());
                         }
+                    }
+                }
+
+                // Abandon torrents stalled with <1 KiB progress for 60 min & auto-try next candidate
+                for id in stalled_ids {
+                    let removed = jobs.lock().unwrap().remove(&id);
+                    if let Some(mut job) = removed {
+                        job.permit = None;
+                        let sess_opt = session_state.lock().unwrap().session.clone();
+                        let ev_tx_c = ev_tx.clone();
+                        tokio::spawn(async move {
+                            if let (Some(sess), Some(rid)) = (sess_opt, job.rqbit_id) {
+                                let _ = sess
+                                    .delete(librqbit::api::TorrentIdOrHash::Id(rid), true)
+                                    .await;
+                            }
+                            let _ = fs::remove_dir_all(&job.work_dir);
+                            let mut tried = job.item.tried_info_hashes.clone();
+                            if !job.item.info_hash.is_empty() && !tried.contains(&job.item.info_hash)
+                            {
+                                tried.push(job.item.info_hash.clone());
+                            }
+                            append_log(
+                                "download",
+                                &format!(
+                                    "Abandoned stalled download (60m no progress): {}",
+                                    job.item.name
+                                ),
+                            );
+                            let _ = ev_tx_c.send(EngineEvent::Rejected {
+                                item: job.item,
+                                reason: "Stalled with no progress for 60 minutes".into(),
+                                candidates: job.candidates,
+                                tried_hashes: tried,
+                                target: job.target,
+                                quality: job.quality,
+                            });
+                        });
+                        changed = true;
                     }
                 }
 
@@ -867,7 +1038,7 @@ impl TorrentEngine {
                         continue;
                     };
                     // Drop the semaphore slot immediately so the next queued torrent can start
-                    // while this finished video moves across drives on a blocking worker thread.
+                    // while this finished video is probed & moved on a blocking worker thread.
                     job.permit = None;
                     let sess_opt = session_state.lock().unwrap().session.clone();
                     let ev_tx_c = ev_tx.clone();
@@ -875,39 +1046,183 @@ impl TorrentEngine {
                         if let (Some(sess), Some(rid)) = (sess_opt, job.rqbit_id) {
                             let _ = sess.delete(librqbit::api::TorrentIdOrHash::Id(rid), false).await;
                         }
-                        let moved = tokio::task::spawn_blocking(move || {
+                        enum FinalizeOutcome {
+                            Completed {
+                                item: DownloadItem,
+                                dest_path: String,
+                                probed_resolution: Option<String>,
+                            },
+                            Rejected {
+                                item: DownloadItem,
+                                reason: String,
+                                candidates: Vec<TorrentCandidate>,
+                                tried_hashes: Vec<String>,
+                                target: DownloadTarget,
+                                quality: QualityRules,
+                            },
+                            Failed,
+                        }
+                        let outcome = tokio::task::spawn_blocking(move || {
                             let src = job
                                 .selected_file_rel
                                 .as_ref()
                                 .map(|rel| job.work_dir.join(rel))
                                 .filter(|p| p.is_file())
                                 .or_else(|| find_largest_video_in(&job.work_dir));
-                            if let Some(src_path) = src {
-                                let ext = src_path
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .unwrap_or("mkv");
-                                let dest = build_dest_path(&job.target, ext);
-                                if let Err(e) = move_file_cross_device(&src_path, &dest) {
-                                    append_log("download", &format!("Move failed: {}", e));
-                                    return None;
-                                }
+                            let Some(src_path) = src else {
                                 let _ = fs::remove_dir_all(&job.work_dir);
-                                job.item.status = "done".into();
-                                job.item.progress = 1.0;
-                                job.item.download_speed = 0.0;
-                                job.item.save_path = dest.to_string_lossy().to_string();
-                                append_log("download", &format!("Completed: {}", dest.display()));
-                                Some((job.item, dest.to_string_lossy().to_string()))
-                            } else {
-                                None
+                                return FinalizeOutcome::Failed;
+                            };
+
+                            // Post-download ffprobe resolution + real file size verification (matches Electron)
+                            let probed_res = probe_video_resolution(&src_path, &job.settings);
+                            let file_bytes = fs::metadata(&src_path).map(|m| m.len()).unwrap_or(0);
+                            if let Some(ref res) = probed_res {
+                                if !meets_min_resolution(Some(res.as_str()), &job.quality.minimum) {
+                                    let reason = format!(
+                                        "Verified resolution {} is below minimum {}",
+                                        res, job.quality.minimum
+                                    );
+                                    append_log(
+                                        "download",
+                                        &format!("Post-download reject: {} ({})", job.item.name, reason),
+                                    );
+                                    let _ = fs::remove_dir_all(&job.work_dir);
+                                    let mut tried = job.item.tried_info_hashes.clone();
+                                    if !job.item.info_hash.is_empty()
+                                        && !tried.contains(&job.item.info_hash)
+                                    {
+                                        tried.push(job.item.info_hash.clone());
+                                    }
+                                    return FinalizeOutcome::Rejected {
+                                        item: job.item,
+                                        reason,
+                                        candidates: job.candidates,
+                                        tried_hashes: tried,
+                                        target: job.target,
+                                        quality: job.quality,
+                                    };
+                                }
+                                let min_mb = job.quality.min_mb_for(res);
+                                if min_mb > 0 && file_bytes < min_mb.saturating_mul(1024 * 1024) {
+                                    let actual_mb = file_bytes / (1024 * 1024);
+                                    let reason = format!(
+                                        "Verified file too small for {} ({} MB < {} MB)",
+                                        res, actual_mb, min_mb
+                                    );
+                                    append_log(
+                                        "download",
+                                        &format!("Post-download reject: {} ({})", job.item.name, reason),
+                                    );
+                                    let _ = fs::remove_dir_all(&job.work_dir);
+                                    let mut tried = job.item.tried_info_hashes.clone();
+                                    if !job.item.info_hash.is_empty()
+                                        && !tried.contains(&job.item.info_hash)
+                                    {
+                                        tried.push(job.item.info_hash.clone());
+                                    }
+                                    return FinalizeOutcome::Rejected {
+                                        item: job.item,
+                                        reason,
+                                        candidates: job.candidates,
+                                        tried_hashes: tried,
+                                        target: job.target,
+                                        quality: job.quality,
+                                    };
+                                }
+                            }
+
+                            let ext = src_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("mkv");
+                            let dest = build_dest_path(&job.target, &job.settings, ext);
+                            if let Err(e) = move_file_cross_device(&src_path, &dest) {
+                                append_log("download", &format!("Move failed: {}", e));
+                                return FinalizeOutcome::Failed;
+                            }
+                            let _ = fs::remove_dir_all(&job.work_dir);
+
+                            // Write Kodi / Plex compatible .nfo sidecars beside the placed video
+                            let nfos = match &job.target {
+                                DownloadTarget::Episode {
+                                    show,
+                                    season,
+                                    episode,
+                                    episode_title,
+                                    ..
+                                } => nfo::write_episode_nfos(
+                                    show,
+                                    *season,
+                                    *episode,
+                                    Some(episode_title.as_str()),
+                                    &dest,
+                                ),
+                                DownloadTarget::Movie { movie, .. } => {
+                                    nfo::write_movie_nfos(movie, &dest, &job.settings)
+                                }
+                            };
+                            if !nfos.is_empty() {
+                                append_log(
+                                    "nfo",
+                                    &format!("Wrote {} NFO sidecar(s) for {}", nfos.len(), dest.display()),
+                                );
+                            }
+
+                            job.item.status = "done".into();
+                            job.item.progress = 1.0;
+                            job.item.download_speed = 0.0;
+                            job.item.save_path = dest.to_string_lossy().to_string();
+                            append_log(
+                                "download",
+                                &format!(
+                                    "Completed: {}{}",
+                                    dest.display(),
+                                    probed_res
+                                        .as_deref()
+                                        .map(|r| format!(" [{}]", r))
+                                        .unwrap_or_default()
+                                ),
+                            );
+                            FinalizeOutcome::Completed {
+                                item: job.item,
+                                dest_path: dest.to_string_lossy().to_string(),
+                                probed_resolution: probed_res,
                             }
                         })
                         .await
-                        .ok()
-                        .flatten();
-                        if let Some((item, dest_path)) = moved {
-                            let _ = ev_tx_c.send(EngineEvent::Completed { item, dest_path });
+                        .unwrap_or(FinalizeOutcome::Failed);
+
+                        match outcome {
+                            FinalizeOutcome::Completed {
+                                item,
+                                dest_path,
+                                probed_resolution,
+                            } => {
+                                let _ = ev_tx_c.send(EngineEvent::Completed {
+                                    item,
+                                    dest_path,
+                                    probed_resolution,
+                                });
+                            }
+                            FinalizeOutcome::Rejected {
+                                item,
+                                reason,
+                                candidates,
+                                tried_hashes,
+                                target,
+                                quality,
+                            } => {
+                                let _ = ev_tx_c.send(EngineEvent::Rejected {
+                                    item,
+                                    reason,
+                                    candidates,
+                                    tried_hashes,
+                                    target,
+                                    quality,
+                                });
+                            }
+                            FinalizeOutcome::Failed => {}
                         }
                     });
                     changed = true;

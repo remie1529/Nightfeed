@@ -969,6 +969,229 @@ pub fn find_local_movie(movie: &Movie, settings: &AppSettings) -> Option<String>
     idx.find_movie(movie)
 }
 
+/// Query available free disk space (in bytes) for `path` (walking up to its nearest existing ancestor).
+#[cfg(windows)]
+pub fn free_disk_space_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.exists() {
+            let mut wide: Vec<u16> = p.as_os_str().encode_wide().collect();
+            wide.push(0);
+            let mut avail: u64 = 0;
+            let mut total: u64 = 0;
+            let mut free: u64 = 0;
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free)
+            };
+            if ok != 0 {
+                return Some(avail);
+            }
+            return None;
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn free_disk_space_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn find_existing_season_dir(show_root: &Path, season_number: i32) -> Option<PathBuf> {
+    let entries = fs::read_dir(show_root).ok()?;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+            if parse_season_dir_number(fname) == Some(season_number) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn is_under_root(dir: &Path, root: &Path) -> bool {
+    let dk = normalize_path_key(dir);
+    let rk = normalize_path_key(root);
+    if rk.is_empty() {
+        return false;
+    }
+    dk == rk || dk.starts_with(&format!("{}\\", rk)) || dk.starts_with(&format!("{}/", rk))
+}
+
+/// Resolve `(show_root, season_dir)` for saving an episode according to multi-library rules:
+/// 1. New shows or new seasons save to the **top-position** TV library (`library_roots[0]`).
+/// 2. If `season_number` already exists in another configured library (e.g. position #2), reuse
+///    that existing season folder — UNLESS that drive's free space is below `min_free_space_gb`
+///    (default 30 GB), in which case it falls back to the **top-position** library instead.
+pub fn resolve_episode_save_dir_with_free_space<F>(
+    show: &Show,
+    settings: &AppSettings,
+    season_number: i32,
+    fallback_root: &str,
+    free_space_fn: F,
+) -> (PathBuf, PathBuf)
+where
+    F: Fn(&Path) -> Option<u64>,
+{
+    let roots = collect_unique_roots(&settings.library_roots, &settings.library_root);
+    let top_root = roots
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from(fallback_root.trim()));
+    let default_show_name = sanitize_name_compact(&show.name);
+
+    // Search all matching existing show folders across show.library_path + all configured TV roots
+    let tv_index = TvRootIndex::scan(settings);
+    let existing_show_dirs = tv_index.find_show_dirs(show);
+
+    let min_bytes: u64 = settings
+        .min_free_space_gb
+        .saturating_mul(1024 * 1024 * 1024);
+
+    // Rule 2: reuse an existing Season XX folder on any library unless its drive is below min_free_space_gb
+    for show_dir in &existing_show_dirs {
+        if let Some(season_dir) = find_existing_season_dir(show_dir, season_number) {
+            let on_top_root = is_under_root(show_dir, &top_root);
+            if min_bytes > 0 && !on_top_root {
+                if let Some(free) = free_space_fn(&season_dir) {
+                    if free < min_bytes {
+                        let free_gb = free as f64 / (1024.0 * 1024.0 * 1024.0);
+                        append_log(
+                            "library",
+                            &format!(
+                                "Drive for {} is low on free space ({:.1} GB < {} GB limit) — redirecting {} S{:02} to top library {}",
+                                season_dir.display(),
+                                free_gb,
+                                settings.min_free_space_gb,
+                                show.name,
+                                season_number,
+                                top_root.display()
+                            ),
+                        );
+                        break;
+                    }
+                }
+            }
+            return (show_dir.clone(), season_dir);
+        }
+    }
+
+    // Rule 1 (and low-space fallback): save to the top-position library!
+    // Reuse an existing show folder already on the top root if one matches, otherwise create `top_root / ShowName`.
+    let top_show_dir = existing_show_dirs
+        .iter()
+        .find(|d| is_under_root(d, &top_root))
+        .cloned()
+        .unwrap_or_else(|| top_root.join(&default_show_name));
+    let season_dir = find_existing_season_dir(&top_show_dir, season_number)
+        .unwrap_or_else(|| top_show_dir.join(format!("Season {:02}", season_number)));
+    (top_show_dir, season_dir)
+}
+
+pub fn resolve_episode_save_dir(
+    show: &Show,
+    settings: &AppSettings,
+    season_number: i32,
+    fallback_root: &str,
+) -> (PathBuf, PathBuf) {
+    resolve_episode_save_dir_with_free_space(
+        show,
+        settings,
+        season_number,
+        fallback_root,
+        free_disk_space_bytes,
+    )
+}
+
+/// Resolve the destination directory for saving a movie:
+/// Reuses an existing dedicated movie folder unless its drive is below `min_free_space_gb`,
+/// otherwise places it under the top-position movie library (`movie_library_roots[0]`).
+pub fn resolve_movie_save_dir_with_free_space<F>(
+    movie: &Movie,
+    settings: &AppSettings,
+    fallback_root: &str,
+    free_space_fn: F,
+) -> PathBuf
+where
+    F: Fn(&Path) -> Option<u64>,
+{
+    let roots = collect_unique_roots(&settings.movie_library_roots, &settings.movie_library_root);
+    let top_root = roots
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from(fallback_root.trim()));
+    let clean = sanitize_name_compact(&movie.title);
+    let folder = match movie.release_year {
+        Some(y) if y > 1800 => format!("{} ({})", clean, y),
+        _ => clean,
+    };
+    let min_bytes: u64 = settings
+        .min_free_space_gb
+        .saturating_mul(1024 * 1024 * 1024);
+
+    // Check if movie already has a dedicated folder on any library
+    let root_keys: HashSet<String> = roots.iter().map(|r| normalize_path_key(r)).collect();
+    let mut existing: Option<PathBuf> = None;
+    if let Some(ref lp) = movie.library_path {
+        let p = PathBuf::from(lp.trim());
+        if p.is_dir() && !root_keys.contains(&normalize_path_key(&p)) {
+            existing = Some(p);
+        }
+    }
+    if existing.is_none() {
+        for r in &roots {
+            let cand = r.join(&folder);
+            if cand.is_dir() {
+                existing = Some(cand);
+                break;
+            }
+        }
+    }
+    if let Some(dir) = existing {
+        let on_top = is_under_root(&dir, &top_root);
+        if min_bytes > 0 && !on_top {
+            if let Some(free) = free_space_fn(&dir) {
+                if free < min_bytes {
+                    let free_gb = free as f64 / (1024.0 * 1024.0 * 1024.0);
+                    append_log(
+                        "library",
+                        &format!(
+                            "Drive for {} is low on free space ({:.1} GB < {} GB limit) — saving {} to top library {}",
+                            dir.display(),
+                            free_gb,
+                            settings.min_free_space_gb,
+                            movie.title,
+                            top_root.display()
+                        ),
+                    );
+                    return top_root.join(&folder);
+                }
+            }
+        }
+        return dir;
+    }
+
+    top_root.join(&folder)
+}
+
+pub fn resolve_movie_save_dir(movie: &Movie, settings: &AppSettings, fallback_root: &str) -> PathBuf {
+    resolve_movie_save_dir_with_free_space(movie, settings, fallback_root, free_disk_space_bytes)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LocalScanSummary {
     pub tv_roots_mounted: usize,
@@ -1246,6 +1469,94 @@ mod tests {
         assert_eq!(s1[4].status, "upcoming", "TBA episode without air date must stay upcoming");
         assert_eq!(show.seasons[1].episodes[0].status, "downloaded", "episode on 2nd TV root inside release subfolder must be found");
         assert_eq!(movies[0].status, "downloaded", "loose movie file in movie root must be found");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn episode_save_placement_follows_top_library_existing_season_and_free_space_limit() {
+        let base = std::env::temp_dir().join(format!(
+            "nf_placement_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let top_lib = base.join("Drive1_Top");
+        let second_lib = base.join("Drive2_Secondary");
+        fs::create_dir_all(&top_lib).unwrap();
+        // Season 02 already exists on Drive2_Secondary
+        fs::create_dir_all(second_lib.join("Bad Monkey").join("Season 02")).unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.library_roots = vec![
+            top_lib.to_string_lossy().to_string(),
+            second_lib.to_string_lossy().to_string(),
+        ];
+        settings.library_root = settings.library_roots[0].clone();
+        settings.min_free_space_gb = 30;
+
+        let show = Show {
+            id: 77,
+            tmdb_id: 77,
+            name: "Bad Monkey".into(),
+            ..Default::default()
+        };
+
+        let gib = 1024u64 * 1024 * 1024;
+
+        // 1. New season (Season 03 doesn't exist anywhere) -> saves to TOP library (Drive1_Top)
+        let (_, s3_dir) = resolve_episode_save_dir_with_free_space(
+            &show,
+            &settings,
+            3,
+            &settings.library_root,
+            |_| Some(500 * gib),
+        );
+        assert_eq!(s3_dir, top_lib.join("Bad Monkey").join("Season 03"));
+
+        // 2. Existing Season 02 on Drive2_Secondary with plenty of space (100 GB >= 30 GB) -> stays on Drive2_Secondary!
+        let (_, s2_dir_ok) = resolve_episode_save_dir_with_free_space(
+            &show,
+            &settings,
+            2,
+            &settings.library_root,
+            |p| {
+                if is_under_root(p, &second_lib) {
+                    Some(100 * gib)
+                } else {
+                    Some(500 * gib)
+                }
+            },
+        );
+        assert_eq!(s2_dir_ok, second_lib.join("Bad Monkey").join("Season 02"));
+
+        // 3. Existing Season 02 on Drive2_Secondary is low on space (12 GB < 30 GB) -> redirects to TOP library (Drive1_Top)!
+        let (_, s2_dir_full) = resolve_episode_save_dir_with_free_space(
+            &show,
+            &settings,
+            2,
+            &settings.library_root,
+            |p| {
+                if is_under_root(p, &second_lib) {
+                    Some(12 * gib)
+                } else {
+                    Some(500 * gib)
+                }
+            },
+        );
+        assert_eq!(s2_dir_full, top_lib.join("Bad Monkey").join("Season 02"));
+
+        // 4. User disables free space limit (0 GB) -> stays on Drive2_Secondary even with 12 GB free
+        settings.min_free_space_gb = 0;
+        let (_, s2_dir_nolimit) = resolve_episode_save_dir_with_free_space(
+            &show,
+            &settings,
+            2,
+            &settings.library_root,
+            |_| Some(12 * gib),
+        );
+        assert_eq!(s2_dir_nolimit, second_lib.join("Bad Monkey").join("Season 02"));
 
         let _ = fs::remove_dir_all(&base);
     }
