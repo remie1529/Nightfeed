@@ -1679,6 +1679,95 @@ impl NightfeedApp {
                         self.fetch_movie(ctx, mid, None, None, None, false);
                     }
                 }
+                TelegramEvent::CheckNow { .. } => {
+                    if !self.data.shows.is_empty() {
+                        self.start_refresh_all_internal(ctx, true);
+                    } else {
+                        self.start_auto_hunt_internal(ctx, true);
+                    }
+                }
+                TelegramEvent::PauseDownloads { id, chat_id } => {
+                    let count = if let Some(target_id) = id {
+                        self.engine.pause(&target_id);
+                        1usize
+                    } else {
+                        let active: Vec<String> = self
+                            .live_downloads
+                            .iter()
+                            .filter(|d| matches!(d.status.as_str(), "downloading" | "queued"))
+                            .map(|d| d.id.clone())
+                            .collect();
+                        let n = active.len();
+                        for did in active {
+                            self.engine.pause(&did);
+                        }
+                        n
+                    };
+                    let settings = self.data.settings.clone();
+                    let msg = if count == 0 {
+                        "No active downloads to pause.".to_string()
+                    } else {
+                        format!("Paused {} download(s).", count)
+                    };
+                    self.rt.spawn(async move {
+                        telegram::notify_chat_text(&settings, chat_id, &msg, None).await;
+                    });
+                }
+                TelegramEvent::ResumeDownloads { id, chat_id } => {
+                    let msg = if self.vpn.kill_switch_active() {
+                        "Cannot resume: VPN kill switch is active. Connect OpenVPN first (/vpn connect).".to_string()
+                    } else if let Some(target_id) = id {
+                        self.engine.resume(&target_id);
+                        "Resumed download.".to_string()
+                    } else {
+                        let paused: Vec<String> = self
+                            .live_downloads
+                            .iter()
+                            .filter(|d| d.status == "paused")
+                            .map(|d| d.id.clone())
+                            .collect();
+                        let n = paused.len();
+                        for did in paused {
+                            self.engine.resume(&did);
+                        }
+                        if n == 0 {
+                            "No paused downloads to resume.".to_string()
+                        } else {
+                            format!("Resumed {} download(s).", n)
+                        }
+                    };
+                    let settings = self.data.settings.clone();
+                    self.rt.spawn(async move {
+                        telegram::notify_chat_text(&settings, chat_id, &msg, None).await;
+                    });
+                }
+                TelegramEvent::VpnCommand { action, chat_id } => {
+                    let msg = match action.as_str() {
+                        "connect" | "on" | "start" => {
+                            self.vpn.connect(self.data.settings.clone());
+                            "Connecting OpenVPN…".to_string()
+                        }
+                        "disconnect" | "off" | "stop" => {
+                            self.vpn.disconnect_async();
+                            "Disconnecting OpenVPN…".to_string()
+                        }
+                        _ => {
+                            let st = self.vpn.status();
+                            format!(
+                                "VPN: {:?}\nIP: {}\nAdapter: {}\nKill switch: {}\nMessage: {}",
+                                st.state,
+                                st.bind_address.as_deref().unwrap_or("—"),
+                                st.bind_device_name.as_deref().unwrap_or("—"),
+                                if st.kill_switch { "ACTIVE (torrents blocked)" } else { "off" },
+                                st.message
+                            )
+                        }
+                    };
+                    let settings = self.data.settings.clone();
+                    self.rt.spawn(async move {
+                        telegram::notify_chat_text(&settings, chat_id, &msg, None).await;
+                    });
+                }
             }
             ctx.request_repaint();
         }

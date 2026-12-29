@@ -38,6 +38,21 @@ pub enum TelegramEvent {
         imdb_id: String,
         chat_id: i64,
     },
+    CheckNow {
+        chat_id: i64,
+    },
+    PauseDownloads {
+        id: Option<String>,
+        chat_id: i64,
+    },
+    ResumeDownloads {
+        id: Option<String>,
+        chat_id: i64,
+    },
+    VpnCommand {
+        action: String,
+        chat_id: i64,
+    },
 }
 
 pub fn normalize_chat_id_token(raw: &str) -> Option<String> {
@@ -366,8 +381,8 @@ pub async fn notify_admins_request(settings: &AppSettings, req: &TelegramRequest
         "parse_mode": "HTML",
         "reply_markup": {
             "inline_keyboard": [[
-                { "text": "Approve", "callback_data": format!("approve:{}", req.id) },
-                { "text": "Deny", "callback_data": format!("deny:{}", req.id) }
+                { "text": "✅ Approve", "callback_data": format!("approve:{}", req.id) },
+                { "text": "❌ Deny", "callback_data": format!("deny:{}", req.id) }
             ]]
         }
     });
@@ -725,6 +740,37 @@ async fn handle_callback(
             None,
         )
         .await;
+    } else if let Some(id_str) = data.strip_prefix("addshow:") {
+        if let Ok(maze_id) = id_str.trim().parse::<i64>() {
+            let _ = ev_tx.send(TelegramEvent::AddShow {
+                tmdb_id: maze_id,
+                chat_id,
+            });
+            let _ = send_message(
+                client,
+                token,
+                &chat_id.to_string(),
+                &format!("Adding TV show #{} to Nightfeed…", maze_id),
+                None,
+            )
+            .await;
+        }
+    } else if let Some(imdb_id) = data.strip_prefix("addmovie:") {
+        let id = imdb_id.trim().to_string();
+        if !id.is_empty() {
+            let _ = ev_tx.send(TelegramEvent::AddMovie {
+                imdb_id: id.clone(),
+                chat_id,
+            });
+            let _ = send_message(
+                client,
+                token,
+                &chat_id.to_string(),
+                &format!("Adding movie {} to Nightfeed…", id),
+                None,
+            )
+            .await;
+        }
     }
 }
 
@@ -786,7 +832,7 @@ async fn handle_message(
                     .await;
                 }
             }
-            "myrequests" => {
+            "myrequests" | "my-requests" | "requests" | "status" => {
                 let list = {
                     let st = shared.read().unwrap();
                     st.requests
@@ -804,12 +850,29 @@ async fn handle_message(
                 };
                 let _ = send_message(client, token, &cid, &msg, None).await;
             }
+            "help" | "start" => {
+                let _ = send_message(
+                    client,
+                    token,
+                    &cid,
+                    "Nightfeed Requests commands:\n\
+                     /request-show <name> — request a TV show\n\
+                     /request-movie <name> — request a movie\n\
+                     /status · /myrequests — view your request status\n\
+                     /help — show this help",
+                    None,
+                )
+                .await;
+            }
             _ => {
                 let _ = send_message(
                     client,
                     token,
                     &cid,
-                    "Requests commands:\n/request-show <name>\n/request-movie <name>\n/myrequests",
+                    &format!(
+                        "Unknown command /{}. Requests chats can use /request-show, /request-movie, /status, /myrequests, /help.",
+                        cmd
+                    ),
                     None,
                 )
                 .await;
@@ -906,11 +969,163 @@ async fn handle_message(
             };
             let _ = send_message(client, token, &cid, &msg, None).await;
         }
+        "check" => {
+            let _ = ev_tx.send(TelegramEvent::CheckNow { chat_id });
+            let _ = send_message(
+                client,
+                token,
+                &cid,
+                "Checking library for new episodes and running auto-hunt…",
+                None,
+            )
+            .await;
+        }
+        "pause" => {
+            let id = (!args.is_empty()).then(|| args.to_string());
+            let _ = ev_tx.send(TelegramEvent::PauseDownloads { id, chat_id });
+        }
+        "resume" => {
+            let id = (!args.is_empty()).then(|| args.to_string());
+            let _ = ev_tx.send(TelegramEvent::ResumeDownloads { id, chat_id });
+        }
+        "vpn" => {
+            let action = if args.is_empty() {
+                "status".to_string()
+            } else {
+                args.to_ascii_lowercase()
+            };
+            let _ = ev_tx.send(TelegramEvent::VpnCommand { action, chat_id });
+        }
+        "search" => {
+            if args.is_empty() {
+                let _ = send_message(client, token, &cid, "Usage: /search <title>", None).await;
+            } else {
+                let (shows_res, movies_res) =
+                    tokio::join!(tvmaze::search_shows(args), imdb::search_movies(args));
+                let shows = shows_res.unwrap_or_default();
+                let movies = movies_res.unwrap_or_default();
+                let mut rows: Vec<serde_json::Value> = Vec::new();
+                let mut lines: Vec<String> = Vec::new();
+                for s in shows.iter().take(3) {
+                    let yr = s
+                        .first_air_date
+                        .as_deref()
+                        .and_then(|d| d.get(0..4))
+                        .map(|y| format!(" ({})", y))
+                        .unwrap_or_default();
+                    lines.push(format!("📺 {}{}", s.name, yr));
+                    rows.push(serde_json::json!([{
+                        "text": format!("➕ TV: {}{}", s.name, yr),
+                        "callback_data": format!("addshow:{}", s.id)
+                    }]));
+                }
+                for m in movies.iter().take(3) {
+                    let yr = m
+                        .release_year
+                        .map(|y| format!(" ({})", y))
+                        .unwrap_or_default();
+                    lines.push(format!("🎬 {}{}", m.title, yr));
+                    rows.push(serde_json::json!([{
+                        "text": format!("➕ Movie: {}{}", m.title, yr),
+                        "callback_data": format!("addmovie:{}", m.imdb_id)
+                    }]));
+                }
+                if lines.is_empty() {
+                    let _ = send_message(
+                        client,
+                        token,
+                        &cid,
+                        &format!("No TV shows or movies found for \"{}\".", args),
+                        None,
+                    )
+                    .await;
+                } else {
+                    let extra = serde_json::json!({
+                        "reply_markup": { "inline_keyboard": rows }
+                    });
+                    let _ = send_message(
+                        client,
+                        token,
+                        &cid,
+                        &format!("Search results for \"{}\":\n{}", args, lines.join("\n")),
+                        Some(extra),
+                    )
+                    .await;
+                }
+            }
+        }
         "request-show" => {
             handle_request_cmd(client, shared, ev_tx, settings, chat_id, from_name, "show", args).await;
         }
         "request-movie" => {
             handle_request_cmd(client, shared, ev_tx, settings, chat_id, from_name, "movie", args).await;
+        }
+        "request" => {
+            let mut sp = args.splitn(2, char::is_whitespace);
+            let k = sp.next().unwrap_or("").to_ascii_lowercase();
+            let q = sp.next().unwrap_or("").trim();
+            if k == "show" || k == "movie" {
+                handle_request_cmd(client, shared, ev_tx, settings, chat_id, from_name, &k, q)
+                    .await;
+            } else {
+                let _ = send_message(
+                    client,
+                    token,
+                    &cid,
+                    "Usage: /request show <name> or /request movie <name>",
+                    None,
+                )
+                .await;
+            }
+        }
+        "requests" | "myrequests" | "my-requests" => {
+            let msg = {
+                let st = shared.read().unwrap();
+                let pending: Vec<String> = st
+                    .requests
+                    .iter()
+                    .filter(|r| r.status == "pending")
+                    .rev()
+                    .take(15)
+                    .map(|r| {
+                        format!(
+                            "• [{}] {} ({}) — by {}",
+                            r.id,
+                            r.title,
+                            r.media_type,
+                            r.requester_name.as_deref().unwrap_or("User")
+                        )
+                    })
+                    .collect();
+                let recent: Vec<String> = st
+                    .requests
+                    .iter()
+                    .filter(|r| r.status != "pending")
+                    .rev()
+                    .take(10)
+                    .map(|r| format!("• {} ({}) [{}]", r.title, r.media_type, r.status))
+                    .collect();
+                if pending.is_empty() && recent.is_empty() {
+                    "No requests yet.".into()
+                } else {
+                    let mut out = String::new();
+                    if !pending.is_empty() {
+                        out.push_str(&format!(
+                            "Pending ({}):\n{}\nUse /approve <id> or /deny <id>\n",
+                            pending.len(),
+                            pending.join("\n")
+                        ));
+                    }
+                    if !recent.is_empty() {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(&format!("Recent:\n{}", recent.join("\n")));
+                    }
+                    out
+                }
+            };
+            let _ = send_message(client, token, &cid, &msg, None).await;
         }
         "approve" => {
             if args.is_empty() {
@@ -941,7 +1156,7 @@ async fn handle_message(
                 let _ = send_message(client, token, &cid, "Usage: /add <show name>", None).await;
             } else {
                 match tvmaze::search_shows(args).await {
-                    Ok(list) if !list.is_empty() => {
+                    Ok(list) if list.len() == 1 => {
                         let first = &list[0];
                         let _ = ev_tx.send(TelegramEvent::AddShow {
                             tmdb_id: first.id,
@@ -956,18 +1171,47 @@ async fn handle_message(
                         )
                         .await;
                     }
+                    Ok(list) if !list.is_empty() => {
+                        let rows: Vec<serde_json::Value> = list
+                            .iter()
+                            .take(5)
+                            .map(|s| {
+                                let yr = s
+                                    .first_air_date
+                                    .as_deref()
+                                    .and_then(|d| d.get(0..4))
+                                    .map(|y| format!(" ({})", y))
+                                    .unwrap_or_default();
+                                serde_json::json!([{
+                                    "text": format!("➕ {}{}", s.name, yr),
+                                    "callback_data": format!("addshow:{}", s.id)
+                                }])
+                            })
+                            .collect();
+                        let extra = serde_json::json!({
+                            "reply_markup": { "inline_keyboard": rows }
+                        });
+                        let _ = send_message(
+                            client,
+                            token,
+                            &cid,
+                            &format!("Pick which TV show to add for \"{}\":", args),
+                            Some(extra),
+                        )
+                        .await;
+                    }
                     _ => {
                         let _ = send_message(client, token, &cid, "No TV show found.", None).await;
                     }
                 }
             }
         }
-        "addmovie" => {
+        "addmovie" | "add-movie" => {
             if args.is_empty() {
-                let _ = send_message(client, token, &cid, "Usage: /addmovie <movie name>", None).await;
+                let _ = send_message(client, token, &cid, "Usage: /add-movie <movie name>", None).await;
             } else {
                 match imdb::search_movies(args).await {
-                    Ok(list) if !list.is_empty() => {
+                    Ok(list) if list.len() == 1 => {
                         let first = &list[0];
                         let _ = ev_tx.send(TelegramEvent::AddMovie {
                             imdb_id: first.imdb_id.clone(),
@@ -982,23 +1226,131 @@ async fn handle_message(
                         )
                         .await;
                     }
+                    Ok(list) if !list.is_empty() => {
+                        let rows: Vec<serde_json::Value> = list
+                            .iter()
+                            .take(5)
+                            .map(|m| {
+                                let yr = m
+                                    .release_year
+                                    .map(|y| format!(" ({})", y))
+                                    .unwrap_or_default();
+                                serde_json::json!([{
+                                    "text": format!("➕ {}{}", m.title, yr),
+                                    "callback_data": format!("addmovie:{}", m.imdb_id)
+                                }])
+                            })
+                            .collect();
+                        let extra = serde_json::json!({
+                            "reply_markup": { "inline_keyboard": rows }
+                        });
+                        let _ = send_message(
+                            client,
+                            token,
+                            &cid,
+                            &format!("Pick which movie to add for \"{}\":", args),
+                            Some(extra),
+                        )
+                        .await;
+                    }
                     _ => {
                         let _ = send_message(client, token, &cid, "No movie found.", None).await;
                     }
                 }
             }
         }
-        _ => {
+        "plex" => {
+            let sub = args.split_whitespace().next().unwrap_or("status").to_ascii_lowercase();
+            let plex_token = crate::addons::read_addon_settings()
+                .get("nightfeed.plex-control")
+                .and_then(|m| m.get("plexToken"))
+                .cloned()
+                .unwrap_or_default();
+            let reply_txt = match sub.as_str() {
+                "start" => tokio::task::spawn_blocking(|| crate::plex_control::start_plex(None))
+                    .await
+                    .ok()
+                    .and_then(|r| r.err())
+                    .map(|e| format!("Plex start failed: {}", e))
+                    .unwrap_or_else(|| "Started Plex Media Server.".into()),
+                "stop" => tokio::task::spawn_blocking(|| crate::plex_control::stop_plex(false))
+                    .await
+                    .ok()
+                    .and_then(|r| r.err())
+                    .map(|e| format!("Plex stop failed: {}", e))
+                    .unwrap_or_else(|| "Stopped Plex Media Server.".into()),
+                "kill" => tokio::task::spawn_blocking(|| crate::plex_control::stop_plex(true))
+                    .await
+                    .ok()
+                    .and_then(|r| r.err())
+                    .map(|e| format!("Plex kill failed: {}", e))
+                    .unwrap_or_else(|| "Killed Plex Media Server.".into()),
+                "restart" => {
+                    tokio::task::spawn_blocking(|| crate::plex_control::restart_plex(None))
+                        .await
+                        .ok()
+                        .and_then(|r| r.err())
+                        .map(|e| format!("Plex restart failed: {}", e))
+                        .unwrap_or_else(|| "Restarted Plex Media Server.".into())
+                }
+                _ => {
+                    let st = crate::plex_control::query_plex_status(plex_token).await;
+                    let state = if st.running {
+                        "Running"
+                    } else if st.found {
+                        "Stopped"
+                    } else {
+                        "Not installed"
+                    };
+                    let mut out = format!(
+                        "Plex Media Server: {}{}\nPID: {} · Memory: {}",
+                        state,
+                        st.version
+                            .as_deref()
+                            .map(|v| format!(" (v{})", v))
+                            .unwrap_or_default(),
+                        st.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into()),
+                        st.memory_mb
+                            .map(|m| format!("{:.1} MB", m))
+                            .unwrap_or_else(|| "—".into()),
+                    );
+                    if !st.sessions.is_empty() {
+                        out.push_str(&format!("\n\nWatching ({}):", st.sessions.len()));
+                        for s in &st.sessions {
+                            out.push_str(&format!("\n• {} — {} [{}]", s.user, s.title, s.state));
+                        }
+                    }
+                    out
+                }
+            };
+            let _ = send_message(client, token, &cid, &reply_txt, None).await;
+        }
+        "help" | "start" => {
             let _ = send_message(
                 client,
                 token,
                 &cid,
                 "Nightfeed Admin commands:\n\
                  /status — library & downloads summary\n\
-                 /shows · /movies · /missing · /downloads\n\
-                 /add <show> · /addmovie <movie>\n\
+                 /shows · /movies · /missing\n\
+                 /check — refresh library & run auto-hunt\n\
+                 /downloads · /pause [id] · /resume [id]\n\
+                 /vpn [connect|disconnect] — VPN status & control\n\
+                 /search <query> — search TV & movies\n\
+                 /add <show> · /add-movie <movie>\n\
                  /request-show <name> · /request-movie <name>\n\
-                 /approve <id> · /deny <id>",
+                 /requests · /approve <id> · /deny <id>\n\
+                 /plex [status|start|stop|restart|kill]",
+                None,
+            )
+            .await;
+        }
+        _ => {
+            let _ = send_message(
+                client,
+                token,
+                &cid,
+                &format!("Unknown command /{}. Try /help", cmd),
                 None,
             )
             .await;
