@@ -6574,13 +6574,18 @@ impl NightfeedApp {
                             TEXT_MUTED,
                         ));
                     } else {
+                        let peer_str = if d.num_seeders > 0 {
+                            format!("{} peer(s) ({} seed)", d.num_peers, d.num_seeders)
+                        } else {
+                            format!("{} peer(s)", d.num_peers)
+                        };
                         ui.label(text_mono(
                             format!(
-                                "{:.1}%  ·  Down {}  ·  Up {}  ·  {} peer(s)",
+                                "{:.1}%  ·  Down {}  ·  Up {}  ·  {}",
                                 d.progress * 100.0,
                                 fmt_speed(d.download_speed),
                                 fmt_speed(d.upload_speed),
-                                d.num_peers
+                                peer_str
                             ),
                             11.5,
                             TEXT_SECONDARY,

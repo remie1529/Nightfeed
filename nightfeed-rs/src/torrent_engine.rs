@@ -10,7 +10,10 @@ use crate::store::{
 use crate::types::{AppSettings, DownloadItem, Movie, QualityRules, Show, TorrentCandidate};
 use anyhow::Result;
 use librqbit::limits::LimitsConfig;
-use librqbit::{AddTorrent, AddTorrentOptions, AddTorrentResponse, ManagedTorrent, Session, SessionOptions};
+use librqbit::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ListenerMode, ListenerOptions,
+    ManagedTorrent, Session, SessionOptions,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::num::NonZeroU32;
@@ -28,6 +31,18 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const VALID_VIDEO_EXTS: &[&str] = &["mkv", "mp4", "avi", "m4v", "wmv", "ts", "mov", "webm"];
 const BAD_EXTS: &[&str] = &["exe", "msi", "bat", "cmd", "scr", "com", "vbs", "ps1", "lnk"];
 const STUCK_NO_PROGRESS_SECS: u64 = 60 * 60; // 60 minutes without >= 1 KiB progress -> abandon & try next
+const STATS_LOG_INTERVAL_SECS: u64 = 15;
+const MIB_TO_BYTES: f64 = 1024.0 * 1024.0;
+
+/// librqbit's `Speed::mbps` is actually MiB/s (`Speed::as_bytes()` multiplies by `1024 * 1024`),
+/// NOT megabits/s. Convert to bytes/sec for Nightfeed's UI and logs.
+fn rqbit_mbps_to_bps(mbps: f64) -> f64 {
+    if mbps.is_finite() && mbps > 0.0 {
+        mbps * MIB_TO_BYTES
+    } else {
+        0.0
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum DownloadTarget {
@@ -93,6 +108,8 @@ struct ActiveJob {
     source_torrent_file: Option<PathBuf>,
     last_progress_bytes: u64,
     last_progress_at: Instant,
+    started_at: Instant,
+    last_stats_log: Instant,
 }
 
 struct SessionState {
@@ -492,15 +509,22 @@ impl TorrentEngine {
         };
 
         let vpn_bound = bind_device.is_some();
+        let trackers = default_trackers();
+        let tracker_count = trackers.len();
         let opts = SessionOptions {
             bind_device_name: bind_device.clone(),
             ipv4_only: vpn_bound,
             disable_local_service_discovery: vpn_bound,
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                ipv4_only: vpn_bound,
+                ..Default::default()
+            }),
             dht: Some(librqbit::DhtSessionConfig {
                 persistence: None,
                 ..Default::default()
             }),
-            trackers: default_trackers(),
+            trackers,
             persistence: None,
             ratelimits: LimitsConfig {
                 download_bps: dl_bps,
@@ -510,12 +534,26 @@ impl TorrentEngine {
         };
 
         let session = Session::new_with_opts(base_dir, opts).await?;
+        let dl_cap = if settings.max_download_speed_kbps > 0 {
+            format!("{} KB/s", settings.max_download_speed_kbps)
+        } else {
+            "unlimited".to_string()
+        };
+        let ul_cap = if settings.max_upload_speed_kbps > 0 {
+            format!("{} KB/s", settings.max_upload_speed_kbps)
+        } else {
+            "unlimited".to_string()
+        };
         append_log(
             "download",
             &format!(
-                "librqbit session ready (bind={}, ipv4_only={})",
+                "librqbit session ready (bind={}, ipv4_only={}, tcp_listen=on, dht=on, trackers={}, dl_limit={}, ul_limit={}, max_conns={})",
                 bind_device.as_deref().unwrap_or("default"),
-                vpn_bound
+                vpn_bound,
+                tracker_count,
+                dl_cap,
+                ul_cap,
+                settings.max_connections
             ),
         );
         {
@@ -697,6 +735,8 @@ impl TorrentEngine {
                     source_torrent_file: req.source_torrent_file.clone(),
                     last_progress_bytes: 0,
                     last_progress_at: Instant::now(),
+                    started_at: Instant::now(),
+                    last_stats_log: Instant::now(),
                 },
             );
         }
@@ -731,6 +771,7 @@ impl TorrentEngine {
             // Note: do NOT hard-block on the background HTTP egress probe — sockets are already strictly
             // pinned to the VPN adapter via IP_UNICAST_IF + local VPN IP bind, and if the probe times out
             // on HTTP port 80 we still let librqbit try trackers & peers directly.
+            let meta_started = Instant::now();
             let list_opts = AddTorrentOptions {
                 list_only: true,
                 ..Default::default()
@@ -752,6 +793,15 @@ impl TorrentEngine {
                     return;
                 }
                 Ok(Err(e)) => {
+                    append_log(
+                        "download",
+                        &format!(
+                            "Metadata failed for {} after {:.1}s: {}",
+                            item.name,
+                            meta_started.elapsed().as_secs_f64(),
+                            e
+                        ),
+                    );
                     engine.reject_and_try_next(&id, format!("Metadata failed: {}", e));
                     return;
                 }
@@ -766,6 +816,11 @@ impl TorrentEngine {
                     return;
                 }
             };
+            let meta_elapsed_secs = meta_started.elapsed().as_secs_f64();
+            let info_hash_hex = list_only.info_hash.as_string();
+            let seen_peers = list_only.seen_peers;
+            let seen_peer_count = seen_peers.len();
+            let cached_torrent_bytes = list_only.torrent_bytes;
 
             let torrent_name = list_only
                 .info
@@ -824,23 +879,44 @@ impl TorrentEngine {
                 });
             }
 
-            // Step 2: Start actual download selecting ONLY `best_idx`!
+            // Step 2: Start actual download selecting ONLY `best_idx`, reusing the metadata bytes
+            // and peers already discovered during Step 1 instead of fetching metadata twice!
             let _ = fs::create_dir_all(&work_dir);
+            let peer_limit = settings.max_connections.clamp(10, 200) as usize;
             let add_opts = AddTorrentOptions {
                 only_files: Some(vec![best_idx]),
                 overwrite: true,
                 output_folder: Some(work_dir.to_string_lossy().to_string()),
-                peer_limit: Some(settings.max_connections.clamp(10, 120) as usize),
+                peer_limit: Some(peer_limit),
+                initial_peers: (!seen_peers.is_empty()).then_some(seen_peers),
                 ..Default::default()
             };
 
-            let add_input = match req.torrent_bytes {
-                Some(ref bytes) => AddTorrent::from_bytes(bytes.clone()),
-                None => AddTorrent::from_url(&req.magnet),
+            let add_input = if !cached_torrent_bytes.is_empty() {
+                AddTorrent::from_bytes(cached_torrent_bytes)
+            } else if let Some(ref bytes) = req.torrent_bytes {
+                AddTorrent::from_bytes(bytes.clone())
+            } else {
+                AddTorrent::from_url(&req.magnet)
             };
             match sess.add_torrent(add_input, Some(add_opts)).await {
                 Ok(AddTorrentResponse::Added(rq_id, handle))
                 | Ok(AddTorrentResponse::AlreadyManaged(rq_id, handle)) => {
+                    let now = Instant::now();
+                    let short_hash = &info_hash_hex[..info_hash_hex.len().min(8)];
+                    append_log(
+                        "download",
+                        &format!(
+                            "Started: {} | hash={} | meta={:.1}s | seed_peers={} | file=\"{}\" ({:.1} MB) | peer_limit={}",
+                            torrent_name,
+                            short_hash,
+                            meta_elapsed_secs,
+                            seen_peer_count,
+                            best_rel,
+                            best_len as f64 / MIB_TO_BYTES,
+                            peer_limit
+                        ),
+                    );
                     {
                         let mut g = engine.jobs.lock().unwrap();
                         if let Some(job) = g.get_mut(&id) {
@@ -850,7 +926,9 @@ impl TorrentEngine {
                             job.item.name = torrent_name;
                             job.item.status = "downloading".into();
                             job.last_progress_bytes = 0;
-                            job.last_progress_at = Instant::now();
+                            job.last_progress_at = now;
+                            job.started_at = now;
+                            job.last_stats_log = now;
                         }
                     }
                     engine.emit_snapshot();
@@ -899,16 +977,21 @@ impl TorrentEngine {
     }
 
     pub fn pause(&self, id: &str) {
+        let mut paused_info: Option<(String, f64)> = None;
         let handle = {
             let mut g = self.jobs.lock().unwrap();
             if let Some(job) = g.get_mut(id) {
                 job.item.status = "paused".into();
                 job.item.download_speed = 0.0;
+                paused_info = Some((job.item.name.clone(), job.item.progress * 100.0));
                 job.handle.clone()
             } else {
                 None
             }
         };
+        if let Some((name, pct)) = paused_info {
+            append_log("download", &format!("Paused: {} ({:.1}%)", name, pct));
+        }
         self.emit_snapshot();
         if let (Some(sess), Some(h)) = (self.session_state.lock().unwrap().session.clone(), handle) {
             self.rt.spawn(async move {
@@ -918,17 +1001,24 @@ impl TorrentEngine {
     }
 
     pub fn resume(&self, id: &str) {
+        let mut resumed_info: Option<(String, f64)> = None;
         let handle = {
             let mut g = self.jobs.lock().unwrap();
             if let Some(job) = g.get_mut(id) {
                 job.item.status = "downloading".into();
                 job.item.error = None;
-                job.last_progress_at = Instant::now();
+                let now = Instant::now();
+                job.last_progress_at = now;
+                job.last_stats_log = now;
+                resumed_info = Some((job.item.name.clone(), job.item.progress * 100.0));
                 job.handle.clone()
             } else {
                 None
             }
         };
+        if let Some((name, pct)) = resumed_info {
+            append_log("download", &format!("Resumed: {} ({:.1}%)", name, pct));
+        }
         self.emit_snapshot();
         if let (Some(sess), Some(h)) = (self.session_state.lock().unwrap().session.clone(), handle) {
             self.rt.spawn(async move {
@@ -941,6 +1031,15 @@ impl TorrentEngine {
         let removed = self.jobs.lock().unwrap().remove(id);
         self.emit_snapshot();
         if let Some(job) = removed {
+            append_log(
+                "download",
+                &format!(
+                    "Cancelled: {} ({:.1}%, {:.1} MB downloaded)",
+                    job.item.name,
+                    job.item.progress * 100.0,
+                    job.last_progress_bytes as f64 / MIB_TO_BYTES
+                ),
+            );
             let sess = self.session_state.lock().unwrap().session.clone();
             let rq_id = job.rqbit_id;
             let work_dir = job.work_dir;
@@ -962,7 +1061,9 @@ impl TorrentEngine {
                 tokio::time::sleep(Duration::from_millis(1200)).await;
                 let mut completed_ids: Vec<String> = Vec::new();
                 let mut stalled_ids: Vec<String> = Vec::new();
+                let mut stats_logs: Vec<String> = Vec::new();
                 let mut changed = false;
+                let sess_for_stats = session_state.lock().unwrap().session.clone();
                 {
                     let mut g = jobs.lock().unwrap();
                     for (id, job) in g.iter_mut() {
@@ -978,25 +1079,99 @@ impl TorrentEngine {
                         let dl_bps = st
                             .live
                             .as_ref()
-                            .map(|l| l.download_speed.mbps * 125_000.0)
+                            .map(|l| rqbit_mbps_to_bps(l.download_speed.mbps))
                             .unwrap_or(0.0);
                         let ul_bps = st
                             .live
                             .as_ref()
-                            .map(|l| l.upload_speed.mbps * 125_000.0)
+                            .map(|l| rqbit_mbps_to_bps(l.upload_speed.mbps))
                             .unwrap_or(0.0);
                         let peers = st
                             .live
                             .as_ref()
                             .map(|l| l.snapshot.peer_stats.live as i32)
                             .unwrap_or(0);
+                        let seeders = st
+                            .live
+                            .as_ref()
+                            .map(|l| l.snapshot.peer_stats.live_seeders as i32)
+                            .unwrap_or(0);
                         job.item.progress = prog;
                         job.item.download_speed = dl_bps;
                         job.item.upload_speed = ul_bps;
                         job.item.num_peers = peers;
+                        job.item.num_seeders = seeders;
                         if st.progress_bytes >= job.last_progress_bytes.saturating_add(1024) {
                             job.last_progress_bytes = st.progress_bytes;
                             job.last_progress_at = Instant::now();
+                        }
+                        if job.last_stats_log.elapsed().as_secs() >= STATS_LOG_INTERVAL_SECS {
+                            job.last_stats_log = Instant::now();
+                            let elapsed_s = job.started_at.elapsed().as_secs_f64().max(0.1);
+                            let done_mb = st.progress_bytes as f64 / MIB_TO_BYTES;
+                            let total_mb = st.total_bytes as f64 / MIB_TO_BYTES;
+                            let avg_mb_s = done_mb / elapsed_s;
+                            let dl_mb_s = dl_bps / MIB_TO_BYTES;
+                            let ul_mb_s = ul_bps / MIB_TO_BYTES;
+                            let tcp_diag = sess_for_stats
+                                .as_ref()
+                                .map(|s| {
+                                    let ss = s.stats_snapshot();
+                                    let v4 = &ss.connections.tcp.v4;
+                                    format!(
+                                        " | tcp_dial=ok:{}/att:{}/err:{}",
+                                        v4.successes, v4.attempts, v4.errors
+                                    )
+                                })
+                                .unwrap_or_default();
+                            if let Some(ref l) = st.live {
+                                let ps = &l.snapshot.peer_stats;
+                                let piece_ms = l
+                                    .average_piece_download_time
+                                    .map(|d| format!("{}ms", d.as_millis()))
+                                    .unwrap_or_else(|| "-".into());
+                                let eta = l
+                                    .time_remaining
+                                    .as_ref()
+                                    .map(|e| e.to_string())
+                                    .unwrap_or_else(|| "-".into());
+                                let fetched_mb = l.snapshot.fetched_bytes as f64 / MIB_TO_BYTES;
+                                stats_logs.push(format!(
+                                    "Progress: {} | {:.1}% ({:.1}/{:.1} MB, fetched={:.1} MB) | down={:.2} MB/s (avg={:.2} MB/s) up={:.2} MB/s | peers: live={} (seed={} tcp={} utp={}) conn={} queue={} seen={} dead={} skip={} steals={} | piece_avg={} | eta={}{}",
+                                    job.item.name,
+                                    prog * 100.0,
+                                    done_mb,
+                                    total_mb,
+                                    fetched_mb,
+                                    dl_mb_s,
+                                    avg_mb_s,
+                                    ul_mb_s,
+                                    ps.live,
+                                    ps.live_seeders,
+                                    ps.live_tcp,
+                                    ps.live_utp,
+                                    ps.connecting,
+                                    ps.queued,
+                                    ps.seen,
+                                    ps.dead,
+                                    ps.not_needed,
+                                    ps.steals,
+                                    piece_ms,
+                                    eta,
+                                    tcp_diag
+                                ));
+                            } else {
+                                stats_logs.push(format!(
+                                    "Progress: {} | state={} | {:.1}% ({:.1}/{:.1} MB) | err={:?}{}",
+                                    job.item.name,
+                                    st.state,
+                                    prog * 100.0,
+                                    done_mb,
+                                    total_mb,
+                                    st.error,
+                                    tcp_diag
+                                ));
+                            }
                         }
                         changed = true;
                         if st.finished {
@@ -1005,6 +1180,9 @@ impl TorrentEngine {
                             stalled_ids.push(id.clone());
                         }
                     }
+                }
+                for line in stats_logs {
+                    append_log("download", &line);
                 }
 
                 // Abandon torrents stalled with <1 KiB progress for 60 min & auto-try next candidate
@@ -1198,6 +1376,9 @@ impl TorrentEngine {
                                 );
                             }
 
+                            let elapsed_s = job.started_at.elapsed().as_secs_f64().max(0.1);
+                            let size_mb = file_bytes as f64 / MIB_TO_BYTES;
+                            let avg_mb_s = size_mb / elapsed_s;
                             job.item.status = "done".into();
                             job.item.progress = 1.0;
                             job.item.download_speed = 0.0;
@@ -1205,12 +1386,15 @@ impl TorrentEngine {
                             append_log(
                                 "download",
                                 &format!(
-                                    "Completed: {}{}",
+                                    "Completed: {}{} ({:.1} MB in {:.1}s, avg {:.2} MB/s)",
                                     dest.display(),
                                     probed_res
                                         .as_deref()
                                         .map(|r| format!(" [{}]", r))
-                                        .unwrap_or_default()
+                                        .unwrap_or_default(),
+                                    size_mb,
+                                    elapsed_s,
+                                    avg_mb_s
                                 ),
                             );
                             FinalizeOutcome::Completed {
@@ -1297,6 +1481,20 @@ fn find_largest_video_in(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn rqbit_speed_converts_mib_per_sec_to_bytes_per_sec() {
+        assert_eq!(rqbit_mbps_to_bps(1.0), 1_048_576.0);
+        assert_eq!(rqbit_mbps_to_bps(10.0), 10_485_760.0);
+        assert_eq!(rqbit_mbps_to_bps(0.0), 0.0);
+        assert_eq!(rqbit_mbps_to_bps(-5.0), 0.0);
+        assert_eq!(rqbit_mbps_to_bps(f64::NAN), 0.0);
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -1308,6 +1506,11 @@ mod tests {
         let opts = SessionOptions {
             bind_device_name: Some("127.0.0.1".into()),
             ipv4_only: true,
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                ipv4_only: true,
+                ..Default::default()
+            }),
             dht: None,
             disable_local_service_discovery: true,
             persistence: None,
