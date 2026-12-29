@@ -11,8 +11,8 @@ use crate::types::{AppSettings, DownloadItem, Movie, QualityRules, Show, Torrent
 use anyhow::Result;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ListenerMode, ListenerOptions,
-    ManagedTorrent, Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, ListenerMode,
+    ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -511,13 +511,26 @@ impl TorrentEngine {
         let vpn_bound = bind_device.is_some();
         let trackers = default_trackers();
         let tracker_count = trackers.len();
+        let peer_opts = PeerConnectionOptions {
+            // Fail fast on dead/firewalled peers (default 10s clogs 70+ slots in connecting state),
+            // but keep live seeders alive across normal 10-30s BitTorrent unchoke rotations.
+            connect_timeout: Some(Duration::from_secs(3)),
+            read_write_timeout: Some(Duration::from_secs(30)),
+            max_request_window: Some(256),
+            ..Default::default()
+        };
         let opts = SessionOptions {
             bind_device_name: bind_device.clone(),
             ipv4_only: vpn_bound,
             disable_local_service_discovery: vpn_bound,
             listen: Some(ListenerOptions {
-                mode: ListenerMode::TcpOnly,
+                mode: ListenerMode::TcpAndUtp,
                 ipv4_only: vpn_bound,
+                ..Default::default()
+            }),
+            connect: Some(ConnectionOptions {
+                enable_tcp: true,
+                peer_opts: Some(peer_opts),
                 ..Default::default()
             }),
             dht: Some(librqbit::DhtSessionConfig {
@@ -544,16 +557,18 @@ impl TorrentEngine {
         } else {
             "unlimited".to_string()
         };
+        let effective_peer_limit = ((settings.max_connections as usize).saturating_mul(3)).clamp(150, 400);
         append_log(
             "download",
             &format!(
-                "librqbit session ready (bind={}, ipv4_only={}, tcp_listen=on, dht=on, trackers={}, dl_limit={}, ul_limit={}, max_conns={})",
+                "librqbit session ready (bind={}, ipv4_only={}, listen=tcp+utp, dht=on, trackers={}, dl_limit={}, ul_limit={}, max_conns={}->slots={}, conn_timeout=3s, rw_timeout=30s)",
                 bind_device.as_deref().unwrap_or("default"),
                 vpn_bound,
                 tracker_count,
                 dl_cap,
                 ul_cap,
-                settings.max_connections
+                settings.max_connections,
+                effective_peer_limit
             ),
         );
         {
@@ -881,8 +896,11 @@ impl TorrentEngine {
 
             // Step 2: Start actual download selecting ONLY `best_idx`, reusing the metadata bytes
             // and peers already discovered during Step 1 instead of fetching metadata twice!
+            // librqbit's peer_limit semaphore covers BOTH connecting and live peers together, so
+            // give 3x headroom over settings.max_connections (clamped 150..=400) so half-open
+            // connects on public swarms never starve live seeders.
             let _ = fs::create_dir_all(&work_dir);
-            let peer_limit = settings.max_connections.clamp(10, 200) as usize;
+            let peer_limit = ((settings.max_connections as usize).saturating_mul(3)).clamp(150, 400);
             let add_opts = AddTorrentOptions {
                 only_files: Some(vec![best_idx]),
                 overwrite: true,
@@ -1117,10 +1135,16 @@ impl TorrentEngine {
                                 .as_ref()
                                 .map(|s| {
                                     let ss = s.stats_snapshot();
-                                    let v4 = &ss.connections.tcp.v4;
+                                    let tv4 = &ss.connections.tcp.v4;
+                                    let uv4 = &ss.connections.utp.v4;
                                     format!(
-                                        " | tcp_dial=ok:{}/att:{}/err:{}",
-                                        v4.successes, v4.attempts, v4.errors
+                                        " | tcp_dial=ok:{}/att:{}/err:{} utp_dial=ok:{}/att:{}/err:{}",
+                                        tv4.successes,
+                                        tv4.attempts,
+                                        tv4.errors,
+                                        uv4.successes,
+                                        uv4.attempts,
+                                        uv4.errors
                                     )
                                 })
                                 .unwrap_or_default();
@@ -1507,8 +1531,18 @@ mod tests {
             bind_device_name: Some("127.0.0.1".into()),
             ipv4_only: true,
             listen: Some(ListenerOptions {
-                mode: ListenerMode::TcpOnly,
+                mode: ListenerMode::TcpAndUtp,
                 ipv4_only: true,
+                ..Default::default()
+            }),
+            connect: Some(ConnectionOptions {
+                enable_tcp: true,
+                peer_opts: Some(PeerConnectionOptions {
+                    connect_timeout: Some(Duration::from_secs(3)),
+                    read_write_timeout: Some(Duration::from_secs(30)),
+                    max_request_window: Some(256),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
             dht: None,
