@@ -7,8 +7,10 @@ use crate::mcp::{self, McpEvent, McpManager};
 use crate::poster_cache::PosterCache;
 use crate::search::{self, filter_quality_results, summarize_auto_rejects};
 use crate::store::{
-    self, append_log, episode_key, find_local_movie, normalize_settings, read_latest_log_tail,
-    refresh_show_air_dates_in_memory, refresh_show_local_statuses, save_app_data,
+    self, append_log, episode_key, find_local_movie, normalize_settings,
+    preserve_show_state_on_refresh, read_latest_log_tail, refresh_show_air_dates_in_memory,
+    refresh_show_local_statuses, save_app_data, scan_all_local_statuses, LocalScanSummary,
+    TvRootIndex,
 };
 use crate::telegram::{self, TelegramEvent, TelegramManager};
 use crate::theme::{
@@ -143,6 +145,8 @@ enum BgEvent {
     LocalStatusesRefreshed {
         shows: Vec<Show>,
         movies: Vec<Movie>,
+        summary: LocalScanSummary,
+        notify: bool,
     },
     UpdateChecked {
         res: Result<UpdateCheckResult, String>,
@@ -232,6 +236,7 @@ pub struct NightfeedApp {
     selected_season: Option<i32>,
     refreshing_all: bool,
     refresh_progress: (usize, usize),
+    scanning_disks: bool,
 
     // Movies state
     movie_filter: MovieFilter,
@@ -408,7 +413,8 @@ impl NightfeedApp {
             });
         }
 
-        // Fast 1-pass background local disk status scan (off the UI thread!) so startup is instant.
+        // Fast 1-pass background local disk status scan across ALL configured TV & movie roots
+        // (off the UI thread!) so startup is instant and every library drive is checked.
         {
             let mut shows_bg = data.shows.clone();
             let mut movies_bg = data.movies.clone();
@@ -416,18 +422,29 @@ impl NightfeedApp {
             let overrides_bg = data.episode_overrides.clone();
             let tx = bg_tx.clone();
             rt.spawn_blocking(move || {
-                for s in &mut shows_bg {
-                    refresh_show_local_statuses(s, &settings_bg, &overrides_bg);
-                }
-                for m in &mut movies_bg {
-                    if let Some(p) = find_local_movie(m, &settings_bg) {
-                        m.local_path = Some(p);
-                        m.status = "downloaded".into();
-                    }
-                }
+                let summary = scan_all_local_statuses(
+                    &mut shows_bg,
+                    &mut movies_bg,
+                    &settings_bg,
+                    &overrides_bg,
+                );
+                append_log(
+                    "library",
+                    &format!(
+                        "Local disk scan complete: {}/{} episode(s) on disk across {} TV root(s), {}/{} movie(s) across {} movie root(s)",
+                        summary.episodes_downloaded,
+                        summary.episodes_total,
+                        summary.tv_roots_mounted,
+                        summary.movies_downloaded,
+                        summary.movies_total,
+                        summary.movie_roots_mounted,
+                    ),
+                );
                 let _ = tx.send(BgEvent::LocalStatusesRefreshed {
                     shows: shows_bg,
                     movies: movies_bg,
+                    summary,
+                    notify: false,
                 });
             });
         }
@@ -499,6 +516,7 @@ impl NightfeedApp {
             selected_season: None,
             refreshing_all: false,
             refresh_progress: (0, 0),
+            scanning_disks: true,
             movie_filter: MovieFilter::All,
             movie_query: String::new(),
             movie_search_input: String::new(),
@@ -778,10 +796,7 @@ impl NightfeedApp {
                     Ok(mut s) => {
                         let existed = self.data.shows.iter().any(|x| x.tmdb_id == s.tmdb_id);
                         if let Some(existing) = self.data.shows.iter().find(|x| x.tmdb_id == s.tmdb_id) {
-                            s.preferred_resolution = existing.preferred_resolution.clone();
-                            s.library_path = existing.library_path.clone();
-                            s.monitored = existing.monitored;
-                            s.added_at = existing.added_at.clone();
+                            preserve_show_state_on_refresh(existing, &mut s);
                         }
                         refresh_show_local_statuses(
                             &mut s,
@@ -865,6 +880,7 @@ impl NightfeedApp {
                     Ok(mut m) => {
                         if let Some(existing) = self.data.movies.iter().find(|x| x.tmdb_id == m.tmdb_id) {
                             m.preferred_resolution = existing.preferred_resolution.clone();
+                            m.library_path = existing.library_path.clone();
                             m.monitored = existing.monitored;
                             m.added_at = existing.added_at.clone();
                             m.local_path = existing.local_path.clone();
@@ -899,18 +915,7 @@ impl NightfeedApp {
                     updated,
                 } => {
                     self.refresh_progress = (done, total);
-                    if let Some(mut s) = updated {
-                        if let Some(existing) = self.data.shows.iter().find(|x| x.tmdb_id == s.tmdb_id) {
-                            s.preferred_resolution = existing.preferred_resolution.clone();
-                            s.library_path = existing.library_path.clone();
-                            s.monitored = existing.monitored;
-                            s.added_at = existing.added_at.clone();
-                        }
-                        refresh_show_local_statuses(
-                            &mut s,
-                            &self.data.settings,
-                            &self.data.episode_overrides,
-                        );
+                    if let Some(s) = updated {
                         if let Some(pos) = self.data.shows.iter().position(|x| x.tmdb_id == s.tmdb_id) {
                             self.data.shows[pos] = s;
                         }
@@ -943,22 +948,58 @@ impl NightfeedApp {
                         self.torrent_results = results;
                     }
                 }
-                BgEvent::LocalStatusesRefreshed { shows, movies } => {
+                BgEvent::LocalStatusesRefreshed {
+                    shows,
+                    movies,
+                    summary,
+                    notify,
+                } => {
+                    self.scanning_disks = false;
                     // Merge refreshed local paths/statuses into live shows & movies without losing any newly added items.
+                    let mut changed = false;
                     let show_map: HashMap<i64, Show> =
                         shows.into_iter().map(|s| (s.tmdb_id, s)).collect();
                     for s in &mut self.data.shows {
                         if let Some(updated) = show_map.get(&s.tmdb_id) {
-                            s.seasons = updated.seasons.clone();
+                            let same = s.seasons.len() == updated.seasons.len()
+                                && s.seasons.iter().zip(updated.seasons.iter()).all(|(a, b)| {
+                                    a.episodes.len() == b.episodes.len()
+                                        && a.episodes.iter().zip(b.episodes.iter()).all(|(ea, eb)| {
+                                            ea.status == eb.status && ea.local_path == eb.local_path
+                                        })
+                                });
+                            if !same {
+                                s.seasons = updated.seasons.clone();
+                                changed = true;
+                            }
                         }
                     }
                     let movie_map: HashMap<i64, Movie> =
                         movies.into_iter().map(|m| (m.tmdb_id, m)).collect();
                     for m in &mut self.data.movies {
                         if let Some(updated) = movie_map.get(&m.tmdb_id) {
-                            m.local_path = updated.local_path.clone();
-                            m.status = updated.status.clone();
+                            if m.status != updated.status || m.local_path != updated.local_path {
+                                m.local_path = updated.local_path.clone();
+                                m.status = updated.status.clone();
+                                changed = true;
+                            }
                         }
+                    }
+                    if changed {
+                        self.persist();
+                    }
+                    if notify {
+                        self.set_toast(
+                            format!(
+                                "Disk scan complete: {}/{} episodes ({} TV root(s)), {}/{} movies",
+                                summary.episodes_downloaded,
+                                summary.episodes_total,
+                                summary.tv_roots_mounted,
+                                summary.movies_downloaded,
+                                summary.movies_total,
+                            ),
+                            false,
+                        );
                     }
                 }
                 BgEvent::HuntPlanned(intents) => {
@@ -1837,6 +1878,46 @@ impl NightfeedApp {
         });
     }
 
+    fn start_local_disk_scan(&mut self, ctx: &egui::Context, notify: bool) {
+        if self.scanning_disks {
+            return;
+        }
+        self.scanning_disks = true;
+        let mut shows_bg = self.data.shows.clone();
+        let mut movies_bg = self.data.movies.clone();
+        let settings_bg = self.data.settings.clone();
+        let overrides_bg = self.data.episode_overrides.clone();
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let summary = scan_all_local_statuses(
+                &mut shows_bg,
+                &mut movies_bg,
+                &settings_bg,
+                &overrides_bg,
+            );
+            append_log(
+                "library",
+                &format!(
+                    "Local disk scan complete: {}/{} episode(s) on disk across {} TV root(s), {}/{} movie(s) across {} movie root(s)",
+                    summary.episodes_downloaded,
+                    summary.episodes_total,
+                    summary.tv_roots_mounted,
+                    summary.movies_downloaded,
+                    summary.movies_total,
+                    summary.movie_roots_mounted,
+                ),
+            );
+            let _ = tx.send(BgEvent::LocalStatusesRefreshed {
+                shows: shows_bg,
+                movies: movies_bg,
+                summary,
+                notify,
+            });
+            c.request_repaint();
+        });
+    }
+
     fn start_refresh_all(&mut self, ctx: &egui::Context) {
         self.start_refresh_all_internal(ctx, false);
     }
@@ -1847,14 +1928,37 @@ impl NightfeedApp {
         }
         self.refreshing_all = true;
         self.refresh_was_quiet = quiet;
-        let ids: Vec<i64> = self.data.shows.iter().map(|s| s.tmdb_id).collect();
-        let total = ids.len();
+        let existing_shows: Vec<Show> = self.data.shows.clone();
+        let total = existing_shows.len();
         self.refresh_progress = (0, total);
+        let settings_bg = self.data.settings.clone();
+        let overrides_bg = self.data.episode_overrides.clone();
         let tx = self.bg_tx.clone();
         let c = ctx.clone();
         self.rt.spawn(async move {
-            for (idx, id) in ids.into_iter().enumerate() {
-                let updated = tvmaze::fetch_show_with_episodes(id).await.ok();
+            // Build top-level TV root index ONCE off the UI thread so every refreshed show scans all libraries quickly
+            let tv_index = std::sync::Arc::new(
+                tokio::task::spawn_blocking(move || TvRootIndex::scan(&settings_bg))
+                    .await
+                    .unwrap_or_else(|_| TvRootIndex::scan(&Default::default())),
+            );
+            let overrides_arc = std::sync::Arc::new(overrides_bg);
+            for (idx, existing) in existing_shows.into_iter().enumerate() {
+                let id = existing.tmdb_id;
+                let fetched = tvmaze::fetch_show_with_episodes(id).await.ok();
+                let updated = if let Some(mut s) = fetched {
+                    preserve_show_state_on_refresh(&existing, &mut s);
+                    let idx_ref = tv_index.clone();
+                    let ov_ref = overrides_arc.clone();
+                    tokio::task::spawn_blocking(move || {
+                        store::refresh_show_local_statuses_with_index(&mut s, &ov_ref, &idx_ref);
+                        s
+                    })
+                    .await
+                    .ok()
+                } else {
+                    None
+                };
                 let _ = tx.send(BgEvent::RefreshAllProgress {
                     done: idx + 1,
                     total,
@@ -3252,6 +3356,12 @@ impl NightfeedApp {
                     let ctx = ui.ctx().clone();
                     self.start_refresh_all(&ctx);
                 }
+                if self.scanning_disks {
+                    ui.label(text_dim("Scanning disks…", 12.5));
+                } else if soft_btn(ui, "Scan disks").clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.start_local_disk_scan(&ctx, true);
+                }
             });
         });
         ui.add_space(12.0);
@@ -3791,23 +3901,44 @@ impl NightfeedApp {
 
             ui.add_space(18.0);
 
-            // Season pills bar + Set all in season dropdown
-            ui.horizontal(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for s in &show.seasons {
-                        let active = self.selected_season == Some(s.season_number);
-                        let s_dl = s.episodes.iter().filter(|e| e.status == "downloaded").count();
-                        let label = format!("Season {}  ({}/{})", s.season_number, s_dl, s.episodes.len());
-                        if filter_pill(ui, active, &label).clicked() {
-                            self.selected_season = Some(s.season_number);
+            // Season pills bar + Set all in season dropdown (dedicated right lane so wrapped pills never overlap)
+            let bar_w = ui.available_width();
+            let dropdown_lane = if self.selected_season.is_some() {
+                176.0_f32
+            } else {
+                0.0_f32
+            };
+            let pills_w = (bar_w - dropdown_lane - 12.0).max(200.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(pills_w, 0.0),
+                    Layout::left_to_right(Align::Center).with_main_wrap(true),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for s in &show.seasons {
+                            let active = self.selected_season == Some(s.season_number);
+                            let s_dl = s
+                                .episodes
+                                .iter()
+                                .filter(|e| e.status == "downloaded")
+                                .count();
+                            let label = format!(
+                                "Season {}  ({}/{})",
+                                s.season_number,
+                                s_dl,
+                                s.episodes.len()
+                            );
+                            if filter_pill(ui, active, &label).clicked() {
+                                self.selected_season = Some(s.season_number);
+                            }
                         }
-                    }
-                });
+                    },
+                );
                 if let Some(sn) = self.selected_season {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         let mut bulk_pick = String::new();
                         egui::ComboBox::from_id_salt(format!("season_bulk_{}", sn))
-                            .width(154.0)
+                            .width(160.0)
                             .selected_text("Set all in season…")
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut bulk_pick, "missing".into(), "Mark all Missing");
@@ -7346,8 +7477,10 @@ impl NightfeedApp {
                 )
                 .clicked()
                 {
+                    let ctx = ui.ctx().clone();
                     self.persist();
                     self.settings_dirty = false;
+                    self.start_local_disk_scan(&ctx, false);
                     self.set_toast("Settings saved (shared with Electron)", false);
                 }
                 if self.settings_dirty {
@@ -9364,6 +9497,7 @@ impl NightfeedApp {
                 self.data = imported;
                 self.settings_dirty = false;
                 self.persist();
+                self.start_local_disk_scan(&ctx, false);
                 self.set_toast(
                     format!("Backup restored ({} shows, {} movies)", sc, mc),
                     false,

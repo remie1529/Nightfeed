@@ -577,6 +577,8 @@ pub struct Movie {
     #[serde(default)]
     pub local_path: Option<String>,
     #[serde(default)]
+    pub library_path: Option<String>,
+    #[serde(default)]
     pub preferred_resolution: Option<String>,
     #[serde(default)]
     pub downloaded_resolution: Option<String>,

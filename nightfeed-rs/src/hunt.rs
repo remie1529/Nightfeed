@@ -2,7 +2,7 @@ use crate::search::{
     extract_info_hash, filter_quality_results, search_episode_torrents, search_movie_torrents,
     summarize_auto_rejects,
 };
-use crate::store::{append_log, find_local_movie, refresh_show_local_statuses};
+use crate::store::{append_log, scan_all_local_statuses};
 use crate::torrent_engine::{DownloadTarget, StartDownloadRequest};
 use crate::types::{AppData, Episode, QualityRules, TorrentCandidate};
 use chrono::{DateTime, Local, Utc};
@@ -80,21 +80,16 @@ pub async fn plan_auto_hunt(
 ) -> Vec<StartDownloadRequest> {
     let today = Local::now().format("%Y-%m-%d").to_string();
 
-    // Refresh local statuses on a blocking thread (fast 1-pass per show) so episodes that aired
-    // today flip `upcoming` -> `missing` and files already on disk are never re-downloaded.
+    // Refresh local statuses on a blocking thread (fast 1-pass across ALL configured TV & movie
+    // library roots) so episodes that aired today flip `upcoming` -> `missing` and files already
+    // on disk are never re-downloaded.
     let data = tokio::task::spawn_blocking(move || {
-        for show in &mut data.shows {
-            refresh_show_local_statuses(show, &data.settings, &data.episode_overrides);
-        }
-        for movie in &mut data.movies {
-            if let Some(p) = find_local_movie(movie, &data.settings) {
-                movie.local_path = Some(p);
-                movie.status = "downloaded".into();
-            } else if movie.status == "downloaded" {
-                movie.local_path = None;
-                movie.status = "missing".into();
-            }
-        }
+        scan_all_local_statuses(
+            &mut data.shows,
+            &mut data.movies,
+            &data.settings,
+            &data.episode_overrides,
+        );
         data
     })
     .await
@@ -315,6 +310,7 @@ pub async fn plan_auto_hunt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::refresh_show_local_statuses;
     use crate::types::{AppSettings, Season, Show};
     use std::collections::HashMap;
 
