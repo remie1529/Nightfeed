@@ -102,11 +102,27 @@ enum TorrentSearchContext {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddShowPolicy {
+    All,
+    Future,
+    Manual,
+}
+
+#[derive(Debug, Clone)]
+struct ToastEntry {
+    id: u64,
+    message: String,
+    is_err: bool,
+    created_at: std::time::Instant,
+}
+
 enum BgEvent {
     TvSearchDone(Result<Vec<TvSearchResult>, String>),
     ShowFetched {
         show: Result<Show, String>,
         select_after: bool,
+        policy: AddShowPolicy,
     },
     MovieSearchDone(Result<Vec<MovieSearchResult>, String>),
     MovieFetched {
@@ -124,7 +140,10 @@ enum BgEvent {
         auto_start_best: bool,
     },
     HuntPlanned(Vec<StartDownloadRequest>),
-    UpdateChecked(Result<UpdateCheckResult, String>),
+    UpdateChecked {
+        res: Result<UpdateCheckResult, String>,
+        quiet: bool,
+    },
     UpdateDownloadProgress(u8),
     UpdateDownloaded(Result<PathBuf, String>),
     LiveTvRefreshed(Result<(Vec<LiveTvChannel>, Option<String>), String>),
@@ -188,6 +207,7 @@ pub struct NightfeedApp {
     tv_search_input: String,
     tv_searching: bool,
     tv_search_results: Vec<TvSearchResult>,
+    pending_add_show: Option<TvSearchResult>,
     selected_show_id: Option<i64>,
     selected_season: Option<i32>,
     refreshing_all: bool,
@@ -263,8 +283,12 @@ pub struct NightfeedApp {
     addon_catalog_loading: bool,
     addon_settings_cache: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
 
-    // Toast / Banner
-    toast: Option<(String, bool)>,
+    // Toast / Bottom-right notifications
+    toasts: Vec<ToastEntry>,
+    next_toast_id: u64,
+    update_banner_dismissed: bool,
+    ovpn_banner_dismissed: bool,
+    kill_switch_banner_dismissed: bool,
 
     // Background channel
     bg_tx: mpsc::UnboundedSender<BgEvent>,
@@ -321,6 +345,19 @@ impl NightfeedApp {
         let installed_addons = addons::list_installed_addons();
         let addon_settings_cache = addons::read_addon_settings();
 
+        // Quiet startup check for newer Nightfeed release (shows bottom-right update card)
+        {
+            let channel = data.settings.update_channel.clone();
+            let tx = bg_tx.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                let res = updater::check_for_updates(&channel)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgEvent::UpdateChecked { res, quiet: true });
+            });
+        }
+
         // Quiet startup check for newer official OpenVPN Community Windows release (never auto-downloads)
         {
             let installed_ver = vpn.status().openvpn_version.clone();
@@ -369,6 +406,7 @@ impl NightfeedApp {
             tv_search_input: String::new(),
             tv_searching: false,
             tv_search_results: Vec::new(),
+            pending_add_show: None,
             selected_show_id: None,
             selected_season: None,
             refreshing_all: false,
@@ -425,7 +463,11 @@ impl NightfeedApp {
             addon_catalog: Vec::new(),
             addon_catalog_loading: false,
             addon_settings_cache,
-            toast: None,
+            toasts: Vec::new(),
+            next_toast_id: 1,
+            update_banner_dismissed: false,
+            ovpn_banner_dismissed: false,
+            kill_switch_banner_dismissed: false,
             bg_tx,
             bg_rx,
         }
@@ -461,12 +503,30 @@ impl NightfeedApp {
             self.data.telegram_requests.clone(),
         );
         if let Err(e) = save_app_data(&self.data) {
-            self.toast = Some((format!("Save failed: {}", e), true));
+            self.set_toast(format!("Save failed: {}", e), true);
         }
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, is_err: bool) {
-        self.toast = Some((msg.into(), is_err));
+        let message = msg.into();
+        let now = std::time::Instant::now();
+        if let Some(last) = self.toasts.last() {
+            if last.message == message && now.duration_since(last.created_at).as_secs() < 2 {
+                return;
+            }
+        }
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.wrapping_add(1);
+        self.toasts.push(ToastEntry {
+            id,
+            message,
+            is_err,
+            created_at: now,
+        });
+        if self.toasts.len() > 4 {
+            let excess = self.toasts.len() - 4;
+            self.toasts.drain(0..excess);
+        }
     }
 
     fn ensure_vpn_allows_torrents(&mut self) -> bool {
@@ -608,8 +668,13 @@ impl NightfeedApp {
                         Err(e) => self.set_toast(format!("TVMaze search failed: {}", e), true),
                     }
                 }
-                BgEvent::ShowFetched { show, select_after } => match show {
+                BgEvent::ShowFetched {
+                    show,
+                    select_after,
+                    policy,
+                } => match show {
                     Ok(mut s) => {
+                        let existed = self.data.shows.iter().any(|x| x.tmdb_id == s.tmdb_id);
                         if let Some(existing) = self.data.shows.iter().find(|x| x.tmdb_id == s.tmdb_id) {
                             s.preferred_resolution = existing.preferred_resolution.clone();
                             s.library_path = existing.library_path.clone();
@@ -623,6 +688,27 @@ impl NightfeedApp {
                         );
                         let id = s.tmdb_id;
                         let name = s.name.clone();
+                        if policy == AddShowPolicy::Future {
+                            let mut ignored_count = 0usize;
+                            for season in &s.seasons {
+                                for ep in &season.episodes {
+                                    if ep.status == "missing" || ep.status == "aired" {
+                                        self.data.episode_overrides.insert(
+                                            episode_key(id, ep.season_number, ep.episode_number),
+                                            "ignored".into(),
+                                        );
+                                        ignored_count += 1;
+                                    }
+                                }
+                            }
+                            if ignored_count > 0 {
+                                refresh_show_local_statuses(
+                                    &mut s,
+                                    &self.data.settings,
+                                    &self.data.episode_overrides,
+                                );
+                            }
+                        }
                         if let Some(pos) = self.data.shows.iter().position(|x| x.tmdb_id == id) {
                             self.data.shows[pos] = s;
                         } else {
@@ -632,7 +718,22 @@ impl NightfeedApp {
                             .shows
                             .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
                         self.persist();
-                        self.set_toast(format!("Updated show: {}", name), false);
+                        let toast_msg = match policy {
+                            AddShowPolicy::All => {
+                                format!("Added {} — queuing missing episodes…", name)
+                            }
+                            AddShowPolicy::Future => {
+                                format!("Added {} (only future episodes)", name)
+                            }
+                            AddShowPolicy::Manual => {
+                                if existed {
+                                    format!("Updated show: {}", name)
+                                } else {
+                                    format!("Added show: {}", name)
+                                }
+                            }
+                        };
+                        self.set_toast(toast_msg, false);
                         if select_after {
                             self.selected_show_id = Some(id);
                             self.selected_season = self
@@ -641,6 +742,9 @@ impl NightfeedApp {
                                 .iter()
                                 .find(|x| x.tmdb_id == id)
                                 .and_then(|x| x.seasons.last().map(|se| se.season_number));
+                        }
+                        if policy == AddShowPolicy::All {
+                            self.start_auto_hunt_for_show(ctx, id);
                         }
                     }
                     Err(e) => self.set_toast(format!("Failed to fetch show: {}", e), true),
@@ -741,7 +845,7 @@ impl NightfeedApp {
                         self.tab = Tab::Downloads;
                     }
                 }
-                BgEvent::UpdateChecked(res) => {
+                BgEvent::UpdateChecked { res, quiet } => {
                     self.update_checking = false;
                     match res {
                         Ok(UpdateCheckResult::UpToDate {
@@ -750,13 +854,16 @@ impl NightfeedApp {
                         }) => {
                             self.update_available = None;
                             self.update_error = None;
-                            self.update_message = Some(format!(
-                                "Up to date (v{}, {} channel)",
-                                latest_version, channel
-                            ));
+                            if !quiet {
+                                self.update_message = Some(format!(
+                                    "Up to date (v{}, {} channel)",
+                                    latest_version, channel
+                                ));
+                            }
                         }
                         Ok(UpdateCheckResult::Available(info)) => {
                             self.update_error = None;
+                            self.update_banner_dismissed = false;
                             self.update_message = Some(format!(
                                 "Version v{} ({}) available — click Download to install",
                                 info.version, info.channel
@@ -764,8 +871,10 @@ impl NightfeedApp {
                             self.update_available = Some(info);
                         }
                         Err(e) => {
-                            self.update_error = Some(e.clone());
-                            self.update_message = Some(e);
+                            if !quiet {
+                                self.update_error = Some(e.clone());
+                                self.update_message = Some(e);
+                            }
                         }
                     }
                 }
@@ -783,6 +892,7 @@ impl NightfeedApp {
                             self.update_progress = Some(100);
                             self.update_installer_path = Some(path);
                             self.update_error = None;
+                            self.update_banner_dismissed = false;
                             self.update_message = Some(
                                 "Installer verified (SHA-512) — click Restart & install".into(),
                             );
@@ -864,6 +974,7 @@ impl NightfeedApp {
                         }
                         Ok(OpenVpnUpdateCheck::UpdateAvailable { installed, latest }) => {
                             self.ovpn_error = None;
+                            self.ovpn_banner_dismissed = false;
                             self.ovpn_message = Some(format!(
                                 "New OpenVPN v{} ({}) available (installed: v{})",
                                 latest.version, latest.revision, installed
@@ -900,6 +1011,7 @@ impl NightfeedApp {
                             self.ovpn_progress = Some(100);
                             self.ovpn_installer_path = Some(path);
                             self.ovpn_error = None;
+                            self.ovpn_banner_dismissed = false;
                             self.ovpn_message = Some(
                                 "OpenVPN MSI downloaded & verified — click Install OpenVPN to run setup"
                                     .into(),
@@ -1464,7 +1576,43 @@ impl NightfeedApp {
         });
     }
 
+    fn start_auto_hunt_for_show(&mut self, ctx: &egui::Context, show_id: i64) {
+        if !self.ensure_vpn_allows_torrents() {
+            return;
+        }
+        let Some(show) = self.data.shows.iter().find(|s| s.tmdb_id == show_id).cloned() else {
+            return;
+        };
+        let mut single = self.data.clone();
+        single.shows = vec![show];
+        single.movies.clear();
+        let mut busy_eps = HashSet::new();
+        for d in self.engine.list() {
+            if d.kind.as_deref() != Some("movie") {
+                busy_eps.insert((d.show_id, d.season_number, d.episode_number));
+            }
+        }
+        self.hunting = true;
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let intents = hunt::plan_auto_hunt(single, busy_eps, HashSet::new()).await;
+            let _ = tx.send(BgEvent::HuntPlanned(intents));
+            c.request_repaint();
+        });
+    }
+
     fn fetch_show(&mut self, ctx: &egui::Context, maze_id: i64, select_after: bool) {
+        self.fetch_show_with_policy(ctx, maze_id, select_after, AddShowPolicy::Manual);
+    }
+
+    fn fetch_show_with_policy(
+        &mut self,
+        ctx: &egui::Context,
+        maze_id: i64,
+        select_after: bool,
+        policy: AddShowPolicy,
+    ) {
         let tx = self.bg_tx.clone();
         let c = ctx.clone();
         self.rt.spawn(async move {
@@ -1474,6 +1622,7 @@ impl NightfeedApp {
             let _ = tx.send(BgEvent::ShowFetched {
                 show: res,
                 select_after,
+                policy,
             });
             c.request_repaint();
         });
@@ -1558,7 +1707,7 @@ impl NightfeedApp {
             let res = updater::check_for_updates(&channel)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BgEvent::UpdateChecked(res));
+            let _ = tx.send(BgEvent::UpdateChecked { res, quiet: false });
             c.request_repaint();
         });
     }
@@ -1945,51 +2094,576 @@ impl NightfeedApp {
                         .clicked()
                     {
                         self.tab = Tab::Settings;
-                    }
-                    if let Some(ref info) = self.update_available {
-                        ui.add_space(5.0);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(format!("Update v{} ready", info.version))
-                                        .family(font_semibold())
-                                        .size(11.5)
-                                        .color(GOLD),
-                                )
-                                .fill(GOLD_SOFT)
-                                .stroke(Stroke::new(1.0_f32, GOLD_DIM))
-                                .rounding(Rounding::same(7.0))
-                                .min_size(Vec2::new(ui.available_width(), 28.0)),
-                            )
-                            .clicked()
-                        {
-                            self.tab = Tab::Settings;
-                        }
-                    }
-                    if let Some(ref ovpn_info) = self.ovpn_available {
-                        if vpn_st.openvpn_found {
-                            ui.add_space(5.0);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("OpenVPN v{} available", ovpn_info.version))
-                                            .family(font_semibold())
-                                            .size(11.0)
-                                            .color(GOLD),
-                                    )
-                                    .fill(GOLD_SOFT)
-                                    .stroke(Stroke::new(1.0_f32, GOLD_DIM))
-                                    .rounding(Rounding::same(7.0))
-                                    .min_size(Vec2::new(ui.available_width(), 26.0)),
-                                )
-                                .clicked()
-                            {
-                                self.tab = Tab::Settings;
-                            }
-                        }
+                        self.settings_section = SettingsSection::Vpn;
                     }
                 });
             });
+    }
+
+    fn render_add_show_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_add_show.clone() else {
+            return;
+        };
+
+        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut chosen_policy: Option<AddShowPolicy> = None;
+
+        // Dimmed backdrop scrim
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("add_show_modal_backdrop"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(screen, Rounding::ZERO, Color32::from_black_alpha(175));
+                if resp.clicked() {
+                    close_modal = true;
+                }
+            });
+
+        let modal_w = (screen.width() - 64.0).clamp(380.0, 470.0);
+        egui::Window::new(format!("Add {}", pending.name))
+            .id(egui::Id::new("add_show_policy_modal"))
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .min_width(modal_w)
+            .max_width(modal_w)
+            .order(egui::Order::Foreground)
+            .frame(
+                Frame::none()
+                    .fill(BG_CARD)
+                    .rounding(Rounding::same(12.0))
+                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                    .shadow(Shadow {
+                        offset: Vec2::new(0.0, 18.0),
+                        blur: 40.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(190),
+                    })
+                    .inner_margin(0.0),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    // Header
+                    Frame::none()
+                        .fill(BG_TABLE_HEAD)
+                        .rounding(Rounding {
+                            nw: 12.0,
+                            ne: 12.0,
+                            sw: 0.0,
+                            se: 0.0,
+                        })
+                        .inner_margin(egui::Margin::symmetric(20.0, 14.0))
+                        .show(ui, |ui| {
+                            ui.set_width(modal_w - 40.0);
+                            ui.horizontal(|ui| {
+                                ui.label(text_bold(format!("Add {}", pending.name), 16.0));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ghost_btn(ui, "Close").clicked() {
+                                        close_modal = true;
+                                    }
+                                });
+                            });
+                        });
+                    divider(ui);
+
+                    // Body
+                    Frame::none()
+                        .inner_margin(egui::Margin::symmetric(20.0, 18.0))
+                        .show(ui, |ui| {
+                            let inner_w = modal_w - 40.0;
+                            ui.set_width(inner_w);
+                            ui.label(text_dim(
+                                "What should we do with episodes that already aired?",
+                                13.0,
+                            ));
+                            ui.add_space(14.0);
+
+                            let choices: [(AddShowPolicy, &str, &str); 3] = [
+                                (
+                                    AddShowPolicy::All,
+                                    "Download all missing",
+                                    "Past aired episodes stay wanted / missing and queue for auto-download.",
+                                ),
+                                (
+                                    AddShowPolicy::Future,
+                                    "Only future episodes",
+                                    "Mark already-aired episodes as Ignored so auto-download skips them.",
+                                ),
+                                (
+                                    AddShowPolicy::Manual,
+                                    "I'll choose manually",
+                                    "Add the show with computed statuses — tweak Ignored / Missing per episode later.",
+                                ),
+                            ];
+
+                            for (idx, (policy, heading, desc)) in choices.iter().enumerate() {
+                                if idx > 0 {
+                                    ui.add_space(10.0);
+                                }
+                                let card_id = ui.make_persistent_id(("add_show_choice", idx));
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(inner_w, 66.0),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                if hovered {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let fill = if hovered { BG_HOVER } else { BG_INPUT };
+                                let stroke_col = if hovered { GOLD_DIM } else { BORDER };
+                                ui.painter().rect(
+                                    rect,
+                                    Rounding::same(8.0),
+                                    fill,
+                                    Stroke::new(1.0_f32, stroke_col),
+                                );
+                                let content_rect = rect.shrink2(Vec2::new(14.0, 10.0));
+                                let mut child_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .id_salt(card_id)
+                                        .max_rect(content_rect)
+                                        .layout(Layout::top_down(Align::Min)),
+                                );
+                                child_ui.spacing_mut().item_spacing.y = 4.0;
+                                child_ui.add(
+                                    egui::Label::new(
+                                        RichText::new(*heading)
+                                            .family(font_bold())
+                                            .size(13.5)
+                                            .color(GOLD),
+                                    )
+                                    .selectable(false),
+                                );
+                                child_ui.add(
+                                    egui::Label::new(
+                                        RichText::new(*desc)
+                                            .size(12.0)
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .wrap()
+                                    .selectable(false),
+                                );
+                                if resp.clicked() {
+                                    chosen_policy = Some(*policy);
+                                }
+                            }
+                        });
+                });
+            });
+
+        if let Some(policy) = chosen_policy {
+            self.pending_add_show = None;
+            self.tv_search_results.clear();
+            self.fetch_show_with_policy(ctx, pending.id, true, policy);
+        } else if close_modal {
+            self.pending_add_show = None;
+        }
+    }
+
+    fn render_bottom_right_notifications(&mut self, ctx: &egui::Context) {
+        // Auto-expire toasts (5s info/success, 7s errors)
+        let now = std::time::Instant::now();
+        self.toasts.retain(|t| {
+            let ttl = if t.is_err { 7 } else { 5 };
+            now.duration_since(t.created_at).as_secs() < ttl
+        });
+        if !self.toasts.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(400));
+        }
+
+        let vpn_st = self.vpn.status();
+        if !vpn_st.kill_switch {
+            self.kill_switch_banner_dismissed = false;
+        }
+        let show_app_update = self.update_available.is_some() && !self.update_banner_dismissed;
+        let show_ovpn_update = self.ovpn_available.is_some()
+            && !self.ovpn_banner_dismissed
+            && vpn_st.openvpn_found;
+        let show_kill_switch = vpn_st.kill_switch
+            && vpn_st.state != VpnConnectionState::Connecting
+            && !self.kill_switch_banner_dismissed;
+
+        if !show_app_update && !show_ovpn_update && !show_kill_switch && self.toasts.is_empty() {
+            return;
+        }
+
+        let card_w = 272.0_f32;
+        let mut do_download_update = false;
+        let mut do_install_update: Option<PathBuf> = None;
+        let mut do_download_ovpn = false;
+        let mut do_install_ovpn: Option<PathBuf> = None;
+        let mut do_open_vpn_settings = false;
+        let mut dismiss_toast_id: Option<u64> = None;
+
+        egui::Area::new(egui::Id::new("bottom_right_notifications"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_width(card_w);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+
+                    // 1. Nightfeed App Update card
+                    if show_app_update {
+                        if let Some(info) = self.update_available.clone() {
+                            Frame::none()
+                                .fill(Color32::from_rgb(31, 26, 17))
+                                .rounding(Rounding::same(10.0))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(98, 80, 38)))
+                                .shadow(Shadow {
+                                    offset: Vec2::new(0.0, 8.0),
+                                    blur: 22.0,
+                                    spread: 0.0,
+                                    color: Color32::from_black_alpha(150),
+                                })
+                                .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(card_w - 28.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("Update {}", info.version))
+                                                .family(font_bold())
+                                                .size(13.5)
+                                                .color(GOLD),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if small_ghost_btn(ui, "✕").clicked() {
+                                                self.update_banner_dismissed = true;
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(4.0);
+                                    if let Some(ref inst) = self.update_installer_path {
+                                        ui.label(
+                                            RichText::new("Ready to install.")
+                                                .size(12.5)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.add_space(8.0);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Restart & install")
+                                                        .family(font_bold())
+                                                        .size(12.5)
+                                                        .color(GOLD_INK),
+                                                )
+                                                .fill(GOLD)
+                                                .stroke(Stroke::NONE)
+                                                .rounding(Rounding::same(6.0))
+                                                .min_size(Vec2::new(ui.available_width(), 32.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            do_install_update = Some(inst.clone());
+                                        }
+                                    } else if self.update_downloading {
+                                        let pct = self.update_progress.unwrap_or(0);
+                                        ui.label(
+                                            RichText::new(format!("Downloading… {}%", pct))
+                                                .size(12.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        ui.add_space(6.0);
+                                        slim_progress(ui, pct as f32 / 100.0, card_w - 28.0);
+                                    } else {
+                                        let sub = self
+                                            .update_error
+                                            .as_deref()
+                                            .unwrap_or("A new version is available.");
+                                        let col = if self.update_error.is_some() {
+                                            WARN_RED
+                                        } else {
+                                            TEXT_SECONDARY
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(sub).size(12.0).color(col),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(8.0);
+                                        let btn_lbl = if self.update_error.is_some() {
+                                            "Retry download"
+                                        } else {
+                                            "Download update"
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(btn_lbl)
+                                                        .family(font_bold())
+                                                        .size(12.5)
+                                                        .color(GOLD_INK),
+                                                )
+                                                .fill(GOLD)
+                                                .stroke(Stroke::NONE)
+                                                .rounding(Rounding::same(6.0))
+                                                .min_size(Vec2::new(ui.available_width(), 32.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            do_download_update = true;
+                                        }
+                                    }
+                                });
+                        }
+                    }
+
+                    // 2. OpenVPN Update card
+                    if show_ovpn_update {
+                        if let Some(ovpn_info) = self.ovpn_available.clone() {
+                            Frame::none()
+                                .fill(Color32::from_rgb(31, 26, 17))
+                                .rounding(Rounding::same(10.0))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(98, 80, 38)))
+                                .shadow(Shadow {
+                                    offset: Vec2::new(0.0, 8.0),
+                                    blur: 22.0,
+                                    spread: 0.0,
+                                    color: Color32::from_black_alpha(150),
+                                })
+                                .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(card_w - 28.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("OpenVPN {}", ovpn_info.version))
+                                                .family(font_bold())
+                                                .size(13.5)
+                                                .color(GOLD),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if small_ghost_btn(ui, "✕").clicked() {
+                                                self.ovpn_banner_dismissed = true;
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(4.0);
+                                    if let Some(ref msi) = self.ovpn_installer_path {
+                                        ui.label(
+                                            RichText::new("Ready to install.")
+                                                .size(12.5)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.add_space(8.0);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Install OpenVPN")
+                                                        .family(font_bold())
+                                                        .size(12.5)
+                                                        .color(GOLD_INK),
+                                                )
+                                                .fill(GOLD)
+                                                .stroke(Stroke::NONE)
+                                                .rounding(Rounding::same(6.0))
+                                                .min_size(Vec2::new(ui.available_width(), 32.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            do_install_ovpn = Some(msi.clone());
+                                        }
+                                    } else if self.ovpn_downloading {
+                                        let pct = self.ovpn_progress.unwrap_or(0);
+                                        ui.label(
+                                            RichText::new(format!("Downloading… {}%", pct))
+                                                .size(12.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        ui.add_space(6.0);
+                                        slim_progress(ui, pct as f32 / 100.0, card_w - 28.0);
+                                    } else {
+                                        let installed_txt = vpn_st
+                                            .openvpn_version
+                                            .as_deref()
+                                            .map(|v| format!("Update available (installed: v{}).", v))
+                                            .unwrap_or_else(|| "A new OpenVPN version is available.".into());
+                                        let sub = self.ovpn_error.as_deref().unwrap_or(&installed_txt);
+                                        let col = if self.ovpn_error.is_some() {
+                                            WARN_RED
+                                        } else {
+                                            TEXT_SECONDARY
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(sub).size(12.0).color(col),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(8.0);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Download OpenVPN")
+                                                        .family(font_bold())
+                                                        .size(12.5)
+                                                        .color(GOLD_INK),
+                                                )
+                                                .fill(GOLD)
+                                                .stroke(Stroke::NONE)
+                                                .rounding(Rounding::same(6.0))
+                                                .min_size(Vec2::new(ui.available_width(), 32.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            do_download_ovpn = true;
+                                        }
+                                    }
+                                });
+                        }
+                    }
+
+                    // 3. VPN Kill Switch card
+                    if show_kill_switch {
+                        Frame::none()
+                            .fill(Color32::from_rgb(38, 19, 21))
+                            .rounding(Rounding::same(10.0))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(102, 44, 48)))
+                            .shadow(Shadow {
+                                offset: Vec2::new(0.0, 8.0),
+                                blur: 22.0,
+                                spread: 0.0,
+                                color: Color32::from_black_alpha(150),
+                            })
+                            .inner_margin(egui::Margin::symmetric(14.0, 11.0))
+                            .show(ui, |ui| {
+                                ui.set_width(card_w - 28.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("VPN kill switch")
+                                            .family(font_bold())
+                                            .size(13.0)
+                                            .color(WARN_RED),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if small_ghost_btn(ui, "✕").clicked() {
+                                            self.kill_switch_banner_dismissed = true;
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Torrents are paused until OpenVPN reconnects.",
+                                        )
+                                        .size(12.0)
+                                        .color(TEXT_SECONDARY),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(8.0);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Open Settings")
+                                                .family(font_semibold())
+                                                .size(12.0)
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .fill(BG_CARD)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                                        .rounding(Rounding::same(6.0))
+                                        .min_size(Vec2::new(ui.available_width(), 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    do_open_vpn_settings = true;
+                                }
+                            });
+                    }
+
+                    // 4. Auto-expiring Toasts
+                    for t in self.toasts.clone() {
+                        let (fg, bg, bdr) = if t.is_err {
+                            (
+                                WARN_RED,
+                                Color32::from_rgb(40, 20, 22),
+                                Color32::from_rgb(98, 44, 48),
+                            )
+                        } else {
+                            (
+                                OK_GREEN,
+                                Color32::from_rgb(20, 34, 25),
+                                Color32::from_rgb(42, 86, 56),
+                            )
+                        };
+                        Frame::none()
+                            .fill(bg)
+                            .rounding(Rounding::same(9.0))
+                            .stroke(Stroke::new(1.0_f32, bdr))
+                            .shadow(Shadow {
+                                offset: Vec2::new(0.0, 6.0),
+                                blur: 18.0,
+                                spread: 0.0,
+                                color: Color32::from_black_alpha(140),
+                            })
+                            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                            .show(ui, |ui| {
+                                ui.set_width(card_w - 24.0);
+                                ui.horizontal(|ui| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(card_w - 52.0, 0.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&t.message)
+                                                        .family(font_semibold())
+                                                        .size(12.5)
+                                                        .color(fg),
+                                                )
+                                                .wrap(),
+                                            );
+                                        },
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                        if small_ghost_btn(ui, "✕").clicked() {
+                                            dismiss_toast_id = Some(t.id);
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                });
+            });
+
+        if let Some(tid) = dismiss_toast_id {
+            self.toasts.retain(|t| t.id != tid);
+        }
+        if do_download_update {
+            self.download_update(ctx);
+        }
+        if let Some(installer) = do_install_update {
+            self.vpn.disconnect();
+            if let Err(e) = updater::launch_installer_and_exit(&installer) {
+                self.set_toast(format!("Install launch failed: {}", e), true);
+            }
+        }
+        if do_download_ovpn {
+            self.download_openvpn_update(ctx);
+        }
+        if let Some(msi) = do_install_ovpn {
+            self.vpn.disconnect();
+            match vpn::launch_openvpn_installer(&msi) {
+                Ok(()) => self.set_toast(
+                    "OpenVPN installer launched — follow the setup wizard, then click Re-detect",
+                    false,
+                ),
+                Err(e) => self.set_toast(format!("Could not launch OpenVPN installer: {}", e), true),
+            }
+        }
+        if do_open_vpn_settings {
+            self.tab = Tab::Settings;
+            self.settings_section = SettingsSection::Vpn;
+        }
     }
 
     fn render_torrent_search_modal(&mut self, ctx: &egui::Context) {
@@ -2367,7 +3041,7 @@ impl NightfeedApp {
         let mut tv_do_search = false;
         let mut tv_clear_results = false;
         let mut tv_open_id: Option<i64> = None;
-        let mut tv_add_id: Option<i64> = None;
+        let mut tv_add_show: Option<TvSearchResult> = None;
 
         card(ui, |ui| {
             let row_w = ui.available_width();
@@ -2438,7 +3112,7 @@ impl NightfeedApp {
                                         tv_open_id = Some(r.id);
                                     }
                                 } else if primary_btn(ui, "+ Add").clicked() {
-                                    tv_add_id = Some(r.id);
+                                    tv_add_show = Some(r.clone());
                                 }
                             });
                         });
@@ -2458,10 +3132,8 @@ impl NightfeedApp {
         if let Some(id) = tv_open_id {
             self.selected_show_id = Some(id);
         }
-        if let Some(id) = tv_add_id {
-            let ctx = ui.ctx().clone();
-            self.fetch_show(&ctx, id, true);
-            self.tv_search_results.clear();
+        if let Some(show_hit) = tv_add_show {
+            self.pending_add_show = Some(show_hit);
         }
 
         ui.add_space(12.0);
@@ -8531,37 +9203,6 @@ impl eframe::App for NightfeedApp {
         egui::CentralPanel::default()
             .frame(Frame::none().fill(BG_MAIN).inner_margin(egui::Margin::symmetric(26.0, 22.0)))
             .show(ctx, |ui| {
-                if let Some((ref msg, is_err)) = self.toast.clone() {
-                    let w = ui.available_width();
-                    let (fg, bg, bdr) = if is_err {
-                        (WARN_RED, Color32::from_rgb(42, 21, 23), Color32::from_rgb(92, 43, 47))
-                    } else {
-                        (OK_GREEN, Color32::from_rgb(20, 38, 26), Color32::from_rgb(40, 82, 54))
-                    };
-                    Frame::none()
-                        .fill(bg)
-                        .rounding(Rounding::same(8.0))
-                        .stroke(Stroke::new(1.0_f32, bdr))
-                        .inner_margin(egui::Margin::symmetric(14.0, 9.0))
-                        .show(ui, |ui| {
-                            ui.set_width((w - 28.0).max(100.0));
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(msg)
-                                        .family(font_semibold())
-                                        .size(13.0)
-                                        .color(fg),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ghost_btn(ui, "✕").clicked() {
-                                        self.toast = None;
-                                    }
-                                });
-                            });
-                        });
-                    ui.add_space(10.0);
-                }
-
                 match self.tab {
                     Tab::Library => self.render_library(ui),
                     Tab::Calendar => self.render_calendar(ui),
@@ -8575,7 +9216,11 @@ impl eframe::App for NightfeedApp {
                 }
             });
 
+        // Bottom-right floating update cards, VPN kill-switch alerts, and auto-expiring toasts
+        self.render_bottom_right_notifications(ctx);
+
         // Floating modal overlays render cleanly above every screen
+        self.render_add_show_modal(ctx);
         self.render_torrent_search_modal(ctx);
         self.render_epg_picker_modal(ctx);
     }
