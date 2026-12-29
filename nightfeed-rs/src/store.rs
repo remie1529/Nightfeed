@@ -143,6 +143,7 @@ fn is_video_file(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(test)]
 fn matches_season_episode(filename: &str, season: i32, episode: i32) -> bool {
     let lower = filename.to_ascii_lowercase();
     let s2 = format!("{:02}", season);
@@ -180,53 +181,199 @@ fn matches_season_episode(filename: &str, season: i32, episode: i32) -> bool {
     false
 }
 
-pub fn find_local_episode(
-    show: &Show,
-    season: i32,
-    episode: i32,
-    settings: &AppSettings,
-) -> Option<String> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(ref lp) = show.library_path {
-        if !lp.trim().is_empty() {
-            roots.push(PathBuf::from(lp));
+/// Electron-compatible `sanitizeName` (strips forbidden Windows chars instead of replacing with space).
+pub fn sanitize_name_compact(input: &str) -> String {
+    let mut s: String = input
+        .chars()
+        .filter(|&c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && (c as u32) >= 32)
+        .collect();
+    s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    while s.ends_with('.') || s.ends_with(' ') {
+        s.pop();
+    }
+    if s.is_empty() {
+        return "Untitled".into();
+    }
+    let upper = s.to_ascii_uppercase();
+    let reserved = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if reserved.contains(&upper.as_str()) {
+        format!("{}_", s)
+    } else {
+        s
+    }
+}
+
+/// Instant, zero-disk-I/O pass: flips episodes whose `air_date <= today` from `upcoming` to `missing`
+/// (and respects `ignored` overrides) without touching the filesystem.
+pub fn refresh_show_air_dates_in_memory(
+    show: &mut Show,
+    overrides: &std::collections::HashMap<String, String>,
+) {
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    for season in &mut show.seasons {
+        for ep in &mut season.episodes {
+            let key = episode_key(show.tmdb_id, ep.season_number, ep.episode_number);
+            if let Some(ov) = overrides.get(&key) {
+                if ov == "ignored" {
+                    ep.status = "ignored".into();
+                    continue;
+                }
+            }
+            if ep.status == "downloaded" || ep.status == "downloading" || ep.status == "ignored" {
+                continue;
+            }
+            if let Some(ref air) = ep.air_date {
+                if !air.is_empty() && air.as_str() <= today.as_str() {
+                    ep.status = "missing".into();
+                } else if !air.is_empty() && air.as_str() > today.as_str() {
+                    ep.status = "upcoming".into();
+                }
+            }
         }
     }
-    let show_folder = sanitize_name(&show.name);
-    let mut seen = HashSet::new();
+}
+
+fn parse_season_dir_number(name: &str) -> Option<i32> {
+    static RE_SEASON: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE_SEASON
+        .get_or_init(|| regex::Regex::new(r"(?i)^(?:season\s*|s)0*(\d+)\b").unwrap());
+    re.captures(name.trim())
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<i32>().ok())
+}
+
+fn parse_episode_numbers_from_filename(name: &str) -> Vec<(i32, i32)> {
+    static RE_SE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_X: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let mut out = Vec::new();
+    let re_se = RE_SE.get_or_init(|| regex::Regex::new(r"(?i)S(\d{1,2})E(\d{1,3})(?:[^0-9]|$)").unwrap());
+    for cap in re_se.captures_iter(name) {
+        if let (Ok(s), Ok(e)) = (cap[1].parse::<i32>(), cap[2].parse::<i32>()) {
+            out.push((s, e));
+        }
+    }
+    if out.is_empty() {
+        let re_x = RE_X
+            .get_or_init(|| regex::Regex::new(r"(?i)(?:^|[^a-z0-9])(\d{1,2})x(\d{1,3})(?:[^0-9]|$)").unwrap());
+        for cap in re_x.captures_iter(name) {
+            if let (Ok(s), Ok(e)) = (cap[1].parse::<i32>(), cap[2].parse::<i32>()) {
+                out.push((s, e));
+            }
+        }
+    }
+    out
+}
+
+/// One-pass filesystem index for a whole show: reads the show folder + each season folder ONCE
+/// (instead of scanning the drive per episode). Matches Electron's `indexLocalEpisodes` plus
+/// both `sanitize_name` and `sanitize_name_compact` folder spellings.
+pub fn index_local_episodes(
+    show: &Show,
+    settings: &AppSettings,
+) -> std::collections::HashMap<(i32, i32), String> {
+    let mut found = std::collections::HashMap::new();
+    let mut show_roots: Vec<PathBuf> = Vec::new();
+    let mut seen_paths = HashSet::new();
+
+    let mut push_dir = |p: PathBuf| {
+        if p.is_dir() {
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            if seen_paths.insert(key) {
+                show_roots.push(p);
+            }
+        }
+    };
+
+    if let Some(ref lp) = show.library_path {
+        if !lp.trim().is_empty() {
+            push_dir(PathBuf::from(lp.trim()));
+        }
+    }
+    let name_space = sanitize_name(&show.name);
+    let name_compact = sanitize_name_compact(&show.name);
+    let mut seen_roots = HashSet::new();
     for r in settings
         .library_roots
         .iter()
         .chain(std::iter::once(&settings.library_root))
     {
-        if r.trim().is_empty() || !seen.insert(r.to_ascii_lowercase()) {
+        if r.trim().is_empty() || !seen_roots.insert(r.to_ascii_lowercase()) {
             continue;
         }
-        roots.push(PathBuf::from(r).join(&show_folder));
+        let base = PathBuf::from(r.trim());
+        push_dir(base.join(&name_compact));
+        if name_space != name_compact {
+            push_dir(base.join(&name_space));
+        }
     }
-    for base in roots {
-        let season_dirs = [
-            base.join(format!("Season {}", season)),
-            base.join(format!("Season {:02}", season)),
-            base.clone(),
-        ];
-        for dir in season_dirs {
-            if let Ok(entries) = fs::read_dir(&dir) {
-                for ent in entries.flatten() {
-                    let path = ent.path();
-                    if !path.is_file() || !is_video_file(&path) {
-                        continue;
+
+    for show_root in show_roots {
+        let Ok(entries) = fs::read_dir(&show_root) else {
+            continue;
+        };
+        let mut season_dirs: Vec<(i32, PathBuf)> = Vec::new();
+        for ent in entries.flatten() {
+            let path = ent.path();
+            if path.is_dir() {
+                if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                    if let Some(sn) = parse_season_dir_number(fname) {
+                        season_dirs.push((sn, path));
                     }
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if matches_season_episode(name, season, episode) {
-                            return Some(path.to_string_lossy().to_string());
+                }
+            } else if path.is_file() && is_video_file(&path) {
+                if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                    for (sn, en) in parse_episode_numbers_from_filename(fname) {
+                        found
+                            .entry((sn, en))
+                            .or_insert_with(|| path.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+        for (season_num, dir) in season_dirs {
+            let Ok(files) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in files.flatten() {
+                let path = ent.path();
+                if !path.is_file() || !is_video_file(&path) {
+                    continue;
+                }
+                if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                    for (sn, en) in parse_episode_numbers_from_filename(fname) {
+                        if sn == season_num {
+                            found
+                                .entry((sn, en))
+                                .or_insert_with(|| path.to_string_lossy().to_string());
                         }
                     }
                 }
             }
         }
     }
-    None
+
+    found
+}
+
+fn any_tv_root_mounted(show: &Show, settings: &AppSettings) -> bool {
+    if let Some(ref lp) = show.library_path {
+        if !lp.trim().is_empty() && Path::new(lp.trim()).exists() {
+            return true;
+        }
+    }
+    for r in settings
+        .library_roots
+        .iter()
+        .chain(std::iter::once(&settings.library_root))
+    {
+        if !r.trim().is_empty() && Path::new(r.trim()).is_dir() {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn refresh_show_local_statuses(
@@ -235,46 +382,60 @@ pub fn refresh_show_local_statuses(
     overrides: &std::collections::HashMap<String, String>,
 ) {
     let today = Local::now().format("%Y-%m-%d").to_string();
-    let show_clone = show.clone();
+    let mounted = any_tv_root_mounted(show, settings);
+    let local_index = if mounted {
+        index_local_episodes(show, settings)
+    } else {
+        std::collections::HashMap::new()
+    };
+    let show_id = show.tmdb_id;
     for season in &mut show.seasons {
         for ep in &mut season.episodes {
-            apply_episode_status(ep, &show_clone, settings, overrides, &today);
+            let key = episode_key(show_id, ep.season_number, ep.episode_number);
+            if let Some(ov) = overrides.get(&key) {
+                if ov == "ignored" {
+                    ep.status = "ignored".into();
+                    continue;
+                }
+            }
+            // Fast O(1) lookup from 1-pass directory index, falling back to existing local_path if still on disk
+            let indexed = local_index
+                .get(&(ep.season_number, ep.episode_number))
+                .cloned();
+            let existing_ok = indexed.is_none()
+                && ep
+                    .local_path
+                    .as_deref()
+                    .map(|p| !p.trim().is_empty() && Path::new(p).is_file())
+                    .unwrap_or(false);
+            if let Some(local) = indexed {
+                ep.local_path = Some(local);
+                ep.status = "downloaded".into();
+                continue;
+            }
+            if existing_ok {
+                ep.status = "downloaded".into();
+                continue;
+            }
+            // If no configured TV drive is mounted right now, don't wipe existing `downloaded` state
+            if !mounted && ep.status == "downloaded" {
+                continue;
+            }
+            ep.local_path = None;
+            if let Some(ov) = overrides.get(&key) {
+                ep.status = ov.clone();
+                continue;
+            }
+            if let Some(ref air) = ep.air_date {
+                if !air.is_empty() && air.as_str() > today.as_str() {
+                    ep.status = "upcoming".into();
+                    continue;
+                }
+            }
+            if ep.status != "downloading" {
+                ep.status = "missing".into();
+            }
         }
-    }
-}
-
-fn apply_episode_status(
-    ep: &mut Episode,
-    show: &Show,
-    settings: &AppSettings,
-    overrides: &std::collections::HashMap<String, String>,
-    today: &str,
-) {
-    let key = episode_key(show.tmdb_id, ep.season_number, ep.episode_number);
-    if let Some(ov) = overrides.get(&key) {
-        if ov == "ignored" {
-            ep.status = "ignored".into();
-            return;
-        }
-    }
-    if let Some(local) = find_local_episode(show, ep.season_number, ep.episode_number, settings) {
-        ep.local_path = Some(local);
-        ep.status = "downloaded".into();
-        return;
-    }
-    ep.local_path = None;
-    if let Some(ov) = overrides.get(&key) {
-        ep.status = ov.clone();
-        return;
-    }
-    if let Some(ref air) = ep.air_date {
-        if !air.is_empty() && air.as_str() > today {
-            ep.status = "upcoming".into();
-            return;
-        }
-    }
-    if ep.status != "downloading" {
-        ep.status = "missing".into();
     }
 }
 
@@ -374,6 +535,12 @@ mod tests {
         assert!(matches_season_episode("Show.S1E1.1080p.mkv", 1, 1));
         assert!(!matches_season_episode("Show.S1E10.1080p.mkv", 1, 1));
         assert!(!matches_season_episode("Show.S01E11.1080p.mkv", 1, 1));
+        assert_eq!(parse_episode_numbers_from_filename("Show.S01E01.1080p.mkv"), vec![(1, 1)]);
+        assert_eq!(parse_episode_numbers_from_filename("Show.S1E10.1080p.mkv"), vec![(1, 10)]);
+        assert_eq!(parse_episode_numbers_from_filename("Show.2x05.720p.mkv"), vec![(2, 5)]);
+        assert_eq!(parse_season_dir_number("Season 01"), Some(1));
+        assert_eq!(parse_season_dir_number("S03"), Some(3));
+        assert_eq!(sanitize_name_compact("9-1-1: Nashville"), "9-1-1 Nashville");
     }
 
     #[test]

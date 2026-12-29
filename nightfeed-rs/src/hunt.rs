@@ -80,20 +80,25 @@ pub async fn plan_auto_hunt(
 ) -> Vec<StartDownloadRequest> {
     let today = Local::now().format("%Y-%m-%d").to_string();
 
-    // Refresh local statuses first so episodes that aired today flip `upcoming` -> `missing`
-    // and files already on disk are never re-downloaded!
-    for show in &mut data.shows {
-        refresh_show_local_statuses(show, &data.settings, &data.episode_overrides);
-    }
-    for movie in &mut data.movies {
-        if let Some(p) = find_local_movie(movie, &data.settings) {
-            movie.local_path = Some(p);
-            movie.status = "downloaded".into();
-        } else if movie.status == "downloaded" {
-            movie.local_path = None;
-            movie.status = "missing".into();
+    // Refresh local statuses on a blocking thread (fast 1-pass per show) so episodes that aired
+    // today flip `upcoming` -> `missing` and files already on disk are never re-downloaded.
+    let data = tokio::task::spawn_blocking(move || {
+        for show in &mut data.shows {
+            refresh_show_local_statuses(show, &data.settings, &data.episode_overrides);
         }
-    }
+        for movie in &mut data.movies {
+            if let Some(p) = find_local_movie(movie, &data.settings) {
+                movie.local_path = Some(p);
+                movie.status = "downloaded".into();
+            } else if movie.status == "downloaded" {
+                movie.local_path = None;
+                movie.status = "missing".into();
+            }
+        }
+        data
+    })
+    .await
+    .unwrap_or_default();
 
     let settings = &data.settings;
     let delay_min = settings.auto_download_delay_minutes;

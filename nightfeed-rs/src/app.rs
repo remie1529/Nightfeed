@@ -8,7 +8,7 @@ use crate::poster_cache::PosterCache;
 use crate::search::{self, filter_quality_results, summarize_auto_rejects};
 use crate::store::{
     self, append_log, episode_key, find_local_movie, normalize_settings, read_latest_log_tail,
-    refresh_show_local_statuses, save_app_data,
+    refresh_show_air_dates_in_memory, refresh_show_local_statuses, save_app_data,
 };
 use crate::telegram::{self, TelegramEvent, TelegramManager};
 use crate::theme::{
@@ -140,6 +140,10 @@ enum BgEvent {
         auto_start_best: bool,
     },
     HuntPlanned(Vec<StartDownloadRequest>),
+    LocalStatusesRefreshed {
+        shows: Vec<Show>,
+        movies: Vec<Movie>,
+    },
     UpdateChecked {
         res: Result<UpdateCheckResult, String>,
         quiet: bool,
@@ -304,19 +308,10 @@ impl NightfeedApp {
     pub fn new(rt: Handle) -> Self {
         let mut data = store::load_app_data().unwrap_or_default();
         normalize_settings(&mut data.settings);
-        // Refresh local statuses immediately on startup so episodes that aired since last run
-        // flip `upcoming` -> `missing` right away.
+        // Instant zero-disk-I/O air-date check so newly aired episodes show `missing` immediately
+        // without blocking window startup on slow HDD/network drives.
         for s in &mut data.shows {
-            refresh_show_local_statuses(s, &data.settings, &data.episode_overrides);
-        }
-        for m in &mut data.movies {
-            if let Some(p) = find_local_movie(m, &data.settings) {
-                m.local_path = Some(p);
-                m.status = "downloaded".into();
-            } else if m.status == "downloaded" {
-                m.local_path = None;
-                m.status = "missing".into();
-            }
+            refresh_show_air_dates_in_memory(s, &data.episode_overrides);
         }
         let (log_path, log_text) = read_latest_log_tail(400);
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
@@ -363,6 +358,30 @@ impl NightfeedApp {
         );
         let installed_addons = addons::list_installed_addons();
         let addon_settings_cache = addons::read_addon_settings();
+
+        // Fast 1-pass background local disk status scan (off the UI thread!) so startup is instant.
+        {
+            let mut shows_bg = data.shows.clone();
+            let mut movies_bg = data.movies.clone();
+            let settings_bg = data.settings.clone();
+            let overrides_bg = data.episode_overrides.clone();
+            let tx = bg_tx.clone();
+            rt.spawn_blocking(move || {
+                for s in &mut shows_bg {
+                    refresh_show_local_statuses(s, &settings_bg, &overrides_bg);
+                }
+                for m in &mut movies_bg {
+                    if let Some(p) = find_local_movie(m, &settings_bg) {
+                        m.local_path = Some(p);
+                        m.status = "downloaded".into();
+                    }
+                }
+                let _ = tx.send(BgEvent::LocalStatusesRefreshed {
+                    shows: shows_bg,
+                    movies: movies_bg,
+                });
+            });
+        }
 
         // Quiet startup check for newer Nightfeed release (shows bottom-right update card)
         {
@@ -863,6 +882,24 @@ impl NightfeedApp {
                         }
                     } else {
                         self.torrent_results = results;
+                    }
+                }
+                BgEvent::LocalStatusesRefreshed { shows, movies } => {
+                    // Merge refreshed local paths/statuses into live shows & movies without losing any newly added items.
+                    let show_map: HashMap<i64, Show> =
+                        shows.into_iter().map(|s| (s.tmdb_id, s)).collect();
+                    for s in &mut self.data.shows {
+                        if let Some(updated) = show_map.get(&s.tmdb_id) {
+                            s.seasons = updated.seasons.clone();
+                        }
+                    }
+                    let movie_map: HashMap<i64, Movie> =
+                        movies.into_iter().map(|m| (m.tmdb_id, m)).collect();
+                    for m in &mut self.data.movies {
+                        if let Some(updated) = movie_map.get(&m.tmdb_id) {
+                            m.local_path = updated.local_path.clone();
+                            m.status = updated.status.clone();
+                        }
                     }
                 }
                 BgEvent::HuntPlanned(intents) => {
@@ -1588,18 +1625,9 @@ impl NightfeedApp {
         } else if !self.ensure_vpn_allows_torrents() {
             return;
         }
-        // Re-evaluate local statuses in-memory too so newly aired episodes show as `missing`
+        // Instant in-memory air-date update only; full 1-pass disk check runs off the UI thread inside `plan_auto_hunt`!
         for s in &mut self.data.shows {
-            refresh_show_local_statuses(s, &self.data.settings, &self.data.episode_overrides);
-        }
-        for m in &mut self.data.movies {
-            if let Some(p) = find_local_movie(m, &self.data.settings) {
-                m.local_path = Some(p);
-                m.status = "downloaded".into();
-            } else if m.status == "downloaded" {
-                m.local_path = None;
-                m.status = "missing".into();
-            }
+            refresh_show_air_dates_in_memory(s, &self.data.episode_overrides);
         }
         self.hunting = true;
         self.hunt_was_quiet = quiet;
