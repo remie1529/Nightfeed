@@ -9600,6 +9600,15 @@ impl NightfeedApp {
                                                 self.settings_dirty = true;
                                             }
                                             ui.add_space(6.0);
+                                            if setting_toggle_row(
+                                                ui,
+                                                "Auto-upgrade lower-resolution downloads",
+                                                Some("Off by default. When enabled, Auto-Hunt also replaces already-downloaded 720p/1080p files below your preferred resolution (never touches Ignored episodes)."),
+                                                &mut self.data.settings.auto_upgrade_enabled,
+                                            ) {
+                                                self.settings_dirty = true;
+                                            }
+                                            ui.add_space(6.0);
                                             divider(ui);
                                             ui.add_space(6.0);
                                             setting_row(

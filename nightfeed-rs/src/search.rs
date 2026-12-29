@@ -168,6 +168,78 @@ fn normalize_words(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// Strict TV episode show-name matcher: extracts the release title *before* `SxxExx` / `NxNN`
+/// (stripping optional leading `[Group]` tags and optional trailing release year / country code)
+/// and ensures it matches `show_name` with NO extra unrelated show words — preventing spin-offs
+/// and unrelated shows (e.g. "Private Eyes West Coast" vs "Private Eyes", or "Marble Hall Murders"
+/// vs "The Murders") from cross-matching.
+pub fn title_matches_episode_show(torrent_title: &str, show_name: &str) -> bool {
+    let show_words = normalize_words(show_name);
+    if show_words.is_empty() {
+        return true;
+    }
+
+    static RE_LEAD_GROUP: OnceLock<Regex> = OnceLock::new();
+    static RE_EP_BOUNDARY: OnceLock<Regex> = OnceLock::new();
+    let stripped = RE_LEAD_GROUP
+        .get_or_init(|| Regex::new(r"^\s*(?:\[[^\]]+\]\s*)+").unwrap())
+        .replace(torrent_title, "");
+    let prefix = match RE_EP_BOUNDARY
+        .get_or_init(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3})(?:[^0-9]|$)").unwrap())
+        .find(&stripped)
+    {
+        Some(m) => &stripped[..m.start()],
+        None => return title_matches_show(torrent_title, show_name),
+    };
+
+    let mut prefix_words = normalize_words(prefix);
+    if prefix_words.is_empty() {
+        return false;
+    }
+
+    let show_word_set: HashSet<&str> = show_words.iter().map(|s| s.as_str()).collect();
+    // Strip optional trailing release year (e.g. "19-2 2014") or country tag ("US"/"UK"/"AU"/"CA")
+    // unless that token is part of the show's own name.
+    while prefix_words.len() > 1 {
+        let last = prefix_words.last().unwrap().as_str();
+        let is_year = last.len() == 4
+            && last.chars().all(|c| c.is_ascii_digit())
+            && (last.starts_with("19") || last.starts_with("20"));
+        let is_country = matches!(last, "us" | "uk" | "au" | "ca" | "nz");
+        if (is_year || is_country) && !show_word_set.contains(last) {
+            prefix_words.pop();
+        } else {
+            break;
+        }
+    }
+
+    let show_joined = show_words.join("");
+    let prefix_joined = prefix_words.join("");
+    if show_joined == prefix_joined {
+        return true;
+    }
+
+    let stop: HashSet<&str> = ["the", "a", "an", "of", "and"].into();
+    let show_sig: Vec<&str> = show_words
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|w| !stop.contains(w))
+        .collect();
+    let prefix_sig: Vec<&str> = prefix_words
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|w| !stop.contains(w))
+        .collect();
+
+    if !show_sig.is_empty() && !prefix_sig.is_empty() {
+        if show_sig == prefix_sig || show_sig.join("") == prefix_sig.join("") {
+            return true;
+        }
+    }
+
+    false
+}
+
 pub fn title_matches_show(torrent_title: &str, show_name: &str) -> bool {
     let show_words = normalize_words(show_name);
     if show_words.is_empty() {
@@ -1134,7 +1206,7 @@ pub async fn search_episode_torrents(
             !is_multi_episode_pack(&r.title)
                 && !torrent_title_blocked(&r.title, &settings.torrent_block_tv)
                 && title_matches_episode(&r.title, season, episode)
-                && title_matches_show(&r.title, show_name)
+                && title_matches_episode_show(&r.title, show_name)
         })
         .collect();
     filtered.sort_by(|a, b| {
@@ -1201,6 +1273,29 @@ mod tests {
     fn numbered_show_and_year_movie_matching() {
         assert!(title_matches_show("9-1-1.S10E01.1080p.WEB.h264", "9-1-1"));
         assert!(!title_matches_show("South.Park.1997.S10E01.2160p", "9-1-1"));
+        assert!(title_matches_episode_show("9-1-1.S10E01.1080p.WEB.h264", "9-1-1"));
+        assert!(title_matches_episode_show("911.S10E01.1080p.WEB.h264", "9-1-1"));
+        assert!(!title_matches_episode_show("9-1-1.Nashville.S01E01.1080p.WEB", "9-1-1"));
+        assert!(title_matches_episode_show("19-2.2014.S02E01.1080p.WEB-DL", "19-2"));
+        assert!(title_matches_episode_show("Alien.Earth.S01E01.1080p.WEB", "Alien: Earth"));
+        assert!(title_matches_episode_show("Vikings.S05E14.The.Lost.Moment.1080p", "Vikings"));
+        assert!(!title_matches_episode_show("Vikings.Valhalla.S01E01.1080p", "Vikings"));
+        assert!(!title_matches_episode_show(
+            "Private Eyes West Coast S01E01 Changing Tides 1080p AMZN WEB-DL",
+            "Private Eyes"
+        ));
+        assert!(!title_matches_episode_show(
+            "Marble Hall Murders S01E04 1080p AMZN WEB-DL",
+            "The Murders"
+        ));
+        assert!(title_matches_episode_show(
+            "The Murders S01E04 1080p AMZN WEB-DL",
+            "The Murders"
+        ));
+        assert!(title_matches_episode_show(
+            "[SubsPlease] Solo Leveling S02E01 (1080p).mkv",
+            "Solo Leveling"
+        ));
         assert!(title_matches_movie_year(
             "Blade.Runner.2049.2017.1080p.BluRay",
             Some(2017),

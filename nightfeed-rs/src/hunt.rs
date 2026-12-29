@@ -249,7 +249,8 @@ pub async fn plan_auto_hunt(
     }
 
     // Quality upgrade hunting for already-downloaded TV episodes below preferred resolution
-    if !tv_root.trim().is_empty() && intents.len() < max_per_run {
+    // (opt-in via Settings -> Downloads & Auto -> "Auto-upgrade lower-resolution downloads")
+    if settings.auto_upgrade_enabled && !tv_root.trim().is_empty() && intents.len() < max_per_run {
         'upgrade_shows: for show in &data.shows {
             if show.monitored == Some(false) {
                 continue;
@@ -261,6 +262,10 @@ pub async fn plan_auto_hunt(
                         break 'upgrade_shows;
                     }
                     if ep.status != "downloaded" {
+                        continue;
+                    }
+                    let ek = crate::store::episode_key(show.tmdb_id, ep.season_number, ep.episode_number);
+                    if data.episode_overrides.get(&ek).map(|s| s.as_str()) == Some("ignored") {
                         continue;
                     }
                     let cur_res = known_local_resolution(
@@ -347,6 +352,9 @@ pub async fn plan_auto_hunt(
             }
             let rules = QualityRules::for_movie(settings, Some(movie));
             let is_upgrade = if movie.status == "downloaded" {
+                if !settings.auto_upgrade_enabled {
+                    continue;
+                }
                 let cur_res = known_local_resolution(
                     movie.downloaded_resolution.as_deref(),
                     movie.local_path.as_deref(),

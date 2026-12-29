@@ -159,6 +159,8 @@ pub struct AppSettings {
     #[serde(default = "default_true", rename = "autoDownload", alias = "autoDownloadEnabled")]
     pub auto_download_enabled: bool,
     #[serde(default)]
+    pub auto_upgrade_enabled: bool,
+    #[serde(default)]
     pub auto_download_delay_minutes: u64,
     #[serde(default)]
     pub launch_on_startup: bool,
@@ -406,6 +408,7 @@ impl Default for AppSettings {
             min_size_mb_movie_2160p: 2000,
             refresh_interval_minutes: 60,
             auto_download_enabled: true,
+            auto_upgrade_enabled: false,
             auto_download_delay_minutes: 0,
             launch_on_startup: false,
             restart_on_crash: false,
