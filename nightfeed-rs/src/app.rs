@@ -306,8 +306,10 @@ pub struct NightfeedApp {
     update_progress: Option<u8>,
     update_available: Option<UpdateInfo>,
     update_installer_path: Option<PathBuf>,
+    update_downloaded_version: Option<String>,
     update_message: Option<String>,
     update_error: Option<String>,
+    last_update_check: std::time::Instant,
 
     // OpenVPN update checker state
     ovpn_checking: bool,
@@ -317,6 +319,7 @@ pub struct NightfeedApp {
     ovpn_installer_path: Option<PathBuf>,
     ovpn_message: Option<String>,
     ovpn_error: Option<String>,
+    last_ovpn_check: std::time::Instant,
 
     // Logs state
     log_path: Option<PathBuf>,
@@ -634,8 +637,10 @@ impl NightfeedApp {
             update_progress: None,
             update_available: None,
             update_installer_path: None,
+            update_downloaded_version: None,
             update_message: None,
             update_error: None,
+            last_update_check: std::time::Instant::now(),
             ovpn_checking: false,
             ovpn_downloading: false,
             ovpn_progress: None,
@@ -643,6 +648,7 @@ impl NightfeedApp {
             ovpn_installer_path: None,
             ovpn_message: None,
             ovpn_error: None,
+            last_ovpn_check: std::time::Instant::now(),
             log_path: None,
             log_text: String::new(),
             log_size_bytes: 0,
@@ -1260,13 +1266,44 @@ impl NightfeedApp {
                             }
                         }
                         Ok(UpdateCheckResult::Available(info)) => {
+                            let same_already_ready = self
+                                .update_downloaded_version
+                                .as_deref()
+                                .map(|v| v == info.version)
+                                .unwrap_or(false)
+                                && self.update_installer_path.is_some();
+                            let is_new_ver = self
+                                .update_available
+                                .as_ref()
+                                .map(|prev| prev.version != info.version)
+                                .unwrap_or(true);
                             self.update_error = None;
-                            self.update_banner_dismissed = false;
-                            self.update_message = Some(format!(
-                                "Version v{} ({}) available — click Download to install",
-                                info.version, info.channel
-                            ));
-                            self.update_available = Some(info);
+                            if is_new_ver {
+                                self.update_banner_dismissed = false;
+                                self.update_installer_path = None;
+                                self.update_downloaded_version = None;
+                                self.update_progress = None;
+                            }
+                            if same_already_ready {
+                                self.update_available = Some(info);
+                            } else {
+                                append_log(
+                                    "updater",
+                                    &format!(
+                                        "Update available: v{} ({}) — downloading installer…",
+                                        info.version, info.channel
+                                    ),
+                                );
+                                self.update_message = Some(format!(
+                                    "Version v{} ({}) found — downloading installer…",
+                                    info.version, info.channel
+                                ));
+                                self.update_available = Some(info);
+                                // Auto-download in background so the bottom-right card is ready to Restart & install (matches Electron)
+                                if !self.update_downloading {
+                                    self.download_update(ctx);
+                                }
+                            }
                         }
                         Err(e) => {
                             if !quiet {
@@ -1289,8 +1326,16 @@ impl NightfeedApp {
                         Ok(path) => {
                             self.update_progress = Some(100);
                             self.update_installer_path = Some(path);
+                            self.update_downloaded_version =
+                                self.update_available.as_ref().map(|i| i.version.clone());
                             self.update_error = None;
                             self.update_banner_dismissed = false;
+                            if let Some(ref info) = self.update_available {
+                                append_log(
+                                    "updater",
+                                    &format!("Update downloaded & verified: v{}", info.version),
+                                );
+                            }
                             self.update_message = Some(
                                 "Installer verified (SHA-512) — click Restart & install".into(),
                             );
@@ -2497,6 +2542,31 @@ impl NightfeedApp {
             self.last_log_poll = std::time::Instant::now();
             self.reload_logs_async(ctx);
         }
+
+        // 6. Periodic background app update check (every 30 minutes) + OpenVPN check (every 12 hours)
+        if !self.update_checking
+            && !self.update_downloading
+            && self.last_update_check.elapsed().as_secs() >= 30 * 60
+        {
+            self.last_update_check = std::time::Instant::now();
+            self.check_updates_quiet(ctx);
+        }
+        if !self.ovpn_checking
+            && !self.ovpn_downloading
+            && self.last_ovpn_check.elapsed().as_secs() >= 12 * 3600
+        {
+            self.last_ovpn_check = std::time::Instant::now();
+            let installed_ver = self.vpn.status().openvpn_version.clone();
+            let tx = self.bg_tx.clone();
+            let c = ctx.clone();
+            self.rt.spawn(async move {
+                let res = vpn::check_openvpn_update(installed_ver)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgEvent::OpenVpnUpdateChecked(res));
+                c.request_repaint();
+            });
+        }
     }
 
     fn open_folder_scan_modal(&mut self, scope: ScanScope) {
@@ -2943,6 +3013,7 @@ impl NightfeedApp {
             return;
         }
         self.persist();
+        self.last_update_check = std::time::Instant::now();
         self.update_checking = true;
         self.update_error = None;
         self.update_message = Some("Checking GitHub Releases…".into());
@@ -2954,6 +3025,23 @@ impl NightfeedApp {
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::UpdateChecked { res, quiet: false });
+            c.request_repaint();
+        });
+    }
+
+    fn check_updates_quiet(&mut self, ctx: &egui::Context) {
+        if self.update_checking || self.update_downloading {
+            return;
+        }
+        self.update_checking = true;
+        let channel = self.data.settings.update_channel.clone();
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = updater::check_for_updates(&channel)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::UpdateChecked { res, quiet: true });
             c.request_repaint();
         });
     }
