@@ -538,6 +538,8 @@ pub struct Show {
     #[serde(default)]
     pub preferred_resolution: Option<String>,
     #[serde(default)]
+    pub minimum_resolution: Option<String>,
+    #[serde(default)]
     pub min_size_mb_720p: Option<u64>,
     #[serde(default)]
     pub min_size_mb_1080p: Option<u64>,
@@ -849,9 +851,13 @@ impl QualityRules {
         let min_2160 = show
             .and_then(|s| s.min_size_mb_2160p)
             .unwrap_or(settings.min_size_mb_tv_2160p);
+        let minimum = show
+            .and_then(|s| s.minimum_resolution.clone())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| settings.minimum_resolution.clone());
         Self {
             preferred,
-            minimum: settings.minimum_resolution.clone(),
+            minimum,
             min_size_mb_720p: min_720,
             min_size_mb_1080p: min_1080,
             min_size_mb_2160p: min_2160,

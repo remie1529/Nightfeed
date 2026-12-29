@@ -155,6 +155,17 @@ pub fn write_addon_settings(all: &HashMap<String, HashMap<String, String>>) -> R
     Ok(())
 }
 
+pub fn set_addon_setting(addon_id: &str, key: &str, value: &str) -> Result<()> {
+    let mut all = read_addon_settings();
+    let entry = all.entry(addon_id.to_string()).or_default();
+    if value.is_empty() {
+        entry.remove(key);
+    } else {
+        entry.insert(key.to_string(), value.to_string());
+    }
+    write_addon_settings(&all)
+}
+
 pub async fn fetch_catalog() -> Result<Vec<CatalogAddonInfo>> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))

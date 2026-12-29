@@ -1248,10 +1248,42 @@ pub fn scan_all_local_statuses(
     summary
 }
 
-pub fn read_latest_log_tail(max_lines: usize) -> (Option<PathBuf>, String) {
+/// Delete daily `nightfeed-*.log` files older than 7 days (matches Electron's 7-day retention).
+pub fn prune_old_logs() {
     let dir = logs_dir();
     let Ok(entries) = fs::read_dir(&dir) else {
-        return (None, String::new());
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(7 * 24 * 3600))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_nf_log = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with("nightfeed-") && n.ends_with(".log"))
+            .unwrap_or(false);
+        if !is_nf_log {
+            continue;
+        }
+        if let Ok(meta) = ent.metadata() {
+            if let Ok(mtime) = meta.modified() {
+                if mtime < cutoff {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+pub fn read_latest_log_tail_with_size(max_lines: usize) -> (Option<PathBuf>, String, u64) {
+    let dir = logs_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return (None, String::new(), 0);
     };
     let mut files: Vec<PathBuf> = entries
         .flatten()
@@ -1265,12 +1297,19 @@ pub fn read_latest_log_tail(max_lines: usize) -> (Option<PathBuf>, String) {
         .collect();
     files.sort();
     let Some(latest) = files.pop() else {
-        return (None, String::new());
+        return (None, String::new(), 0);
     };
+    let size_bytes = fs::metadata(&latest).map(|m| m.len()).unwrap_or(0);
     let content = fs::read_to_string(&latest).unwrap_or_default();
     let lines: Vec<&str> = content.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
-    (Some(latest), lines[start..].join("\n"))
+    (Some(latest), lines[start..].join("\n"), size_bytes)
+}
+
+#[allow(dead_code)]
+pub fn read_latest_log_tail(max_lines: usize) -> (Option<PathBuf>, String) {
+    let (p, t, _) = read_latest_log_tail_with_size(max_lines);
+    (p, t)
 }
 
 pub fn append_log(category: &str, msg: &str) {

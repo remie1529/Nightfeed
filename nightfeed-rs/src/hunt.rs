@@ -218,6 +218,8 @@ pub async fn plan_auto_hunt(
                             candidates,
                             tried_hashes: tried_list,
                             resume_work_dir: None,
+                            torrent_bytes: None,
+                            source_torrent_file: None,
                         });
                     } else if results.is_empty() {
                         append_log(
@@ -326,6 +328,8 @@ pub async fn plan_auto_hunt(
                             candidates,
                             tried_hashes: tried_list,
                             resume_work_dir: None,
+                            torrent_bytes: None,
+                            source_torrent_file: None,
                         });
                     }
                 }
@@ -406,6 +410,8 @@ pub async fn plan_auto_hunt(
                     candidates,
                     tried_hashes: tried_list,
                     resume_work_dir: None,
+                    torrent_bytes: None,
+                    source_torrent_file: None,
                 });
             } else if !is_upgrade && !results.is_empty() {
                 let summary = summarize_auto_rejects(&untried, true, &rules, false, tried_skipped);

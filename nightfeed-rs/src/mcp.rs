@@ -72,6 +72,12 @@ pub enum McpEvent {
         id: String,
         action: String,
     },
+    RefreshShow {
+        maze_id: i64,
+    },
+    RefreshMovie {
+        movie_id: i64,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -430,6 +436,8 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({ "name": "nightfeed_cancel_download", "description": "Cancel a download by id.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } }),
         json!({ "name": "nightfeed_list_requests", "description": "Pending and recent user requests.", "inputSchema": empty }),
         json!({ "name": "nightfeed_resolve_request", "description": "Approve or deny a pending request.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "action": { "type": "string", "enum": ["approved", "denied"] } }, "required": ["id", "action"] } }),
+        json!({ "name": "nightfeed_refresh_show", "description": "Refresh TVMaze metadata & local file statuses for one show.", "inputSchema": { "type": "object", "properties": { "mazeId": { "type": "number" } }, "required": ["mazeId"] } }),
+        json!({ "name": "nightfeed_refresh_movie", "description": "Refresh IMDb metadata & local file status for one movie.", "inputSchema": { "type": "object", "properties": { "id": { "type": "number" } }, "required": ["id"] } }),
     ]
 }
 
@@ -829,6 +837,16 @@ async fn run_tool(mgr: &McpManager, name: &str, args: &Value) -> Result<Value, S
             }
             let _ = mgr.ev_tx.send(McpEvent::ResolveRequest { id, action });
             Ok(json!({ "ok": true }))
+        }
+        "nightfeed_refresh_show" => {
+            let maze_id = arg_i64(args, "mazeId")?;
+            let _ = mgr.ev_tx.send(McpEvent::RefreshShow { maze_id });
+            Ok(json!({ "ok": true, "mazeId": maze_id }))
+        }
+        "nightfeed_refresh_movie" => {
+            let movie_id = arg_i64(args, "id")?;
+            let _ = mgr.ev_tx.send(McpEvent::RefreshMovie { movie_id });
+            Ok(json!({ "ok": true, "id": movie_id }))
         }
         _ => Err(format!("Unknown tool {}", name)),
     }

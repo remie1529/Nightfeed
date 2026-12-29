@@ -2,17 +2,23 @@ use crate::addons::{self, CatalogAddonInfo, InstalledAddonInfo};
 use crate::ftp;
 use crate::hunt::{self, pick_next_candidate, tried_episode_key, tried_movie_key};
 use crate::imdb;
+use crate::library_scan::{
+    self, FolderScanImportOutcome, FolderScanPreview, ParsedManualTorrent, ScanMatchStatus,
+    ScanScope,
+};
 use crate::live_tv::{self, LiveTvManager};
 use crate::mcp::{self, McpEvent, McpManager};
 use crate::nfo;
+use crate::plex_control::{self, PlexStatus};
 use crate::poster_cache::PosterCache;
 use crate::search::{self, filter_quality_results, summarize_auto_rejects};
 use crate::store::{
     self, append_log, episode_key, find_local_movie, normalize_settings,
-    preserve_show_state_on_refresh, read_latest_log_tail, refresh_show_air_dates_in_memory,
-    refresh_show_local_statuses, save_app_data, scan_all_local_statuses, LocalScanSummary,
-    TvRootIndex,
+    preserve_show_state_on_refresh, read_latest_log_tail_with_size,
+    refresh_show_air_dates_in_memory, refresh_show_local_statuses, save_app_data,
+    scan_all_local_statuses, LocalScanSummary, TvRootIndex,
 };
+use crate::sys_win;
 use crate::telegram::{self, TelegramEvent, TelegramManager};
 use crate::theme::{
     badge, badge_colors, card, danger_btn, divider, draw_nav_icon, field_label, filter_pill,
@@ -50,6 +56,8 @@ enum Tab {
     Downloads,
     Requests,
     Addons,
+    LibraryCount,
+    Plex,
     LiveTv,
     Settings,
     Logs,
@@ -172,7 +180,16 @@ enum BgEvent {
         found: bool,
         version: Option<String>,
     },
-    LogsLoaded(Option<PathBuf>, String),
+    LogsLoaded(Option<PathBuf>, String, u64),
+    FolderScanProgress(String),
+    FolderScanPreviewReady(FolderScanPreview),
+    FolderScanImportDone(FolderScanImportOutcome),
+    ManualTorrentResolved(Result<(ParsedManualTorrent, Option<Show>, Option<Movie>), String>),
+    TrailerFetched(Result<String, String>),
+    FfmpegDownloadProgress(u8),
+    FfmpegInstalled(Result<PathBuf, String>),
+    PlexStatusLoaded(PlexStatus),
+    PlexActionDone(Result<String, String>),
 }
 
 /// Dedicated OS thread-pool handles created in `main.rs` so torrent peer I/O,
@@ -235,9 +252,19 @@ pub struct NightfeedApp {
     pending_add_show: Option<TvSearchResult>,
     selected_show_id: Option<i64>,
     selected_season: Option<i32>,
+    selected_shows_bulk: HashSet<i64>,
     refreshing_all: bool,
     refresh_progress: (usize, usize),
     scanning_disks: bool,
+
+    // Folder Scan & Mass Import modal state
+    scan_modal_open: bool,
+    scan_scope: ScanScope,
+    scan_running: bool,
+    scan_importing: bool,
+    scan_progress_msg: String,
+    scan_preview: Option<FolderScanPreview>,
+    scan_import_result: Option<FolderScanImportOutcome>,
 
     // Movies state
     movie_filter: MovieFilter,
@@ -246,6 +273,13 @@ pub struct NightfeedApp {
     movie_searching: bool,
     movie_search_results: Vec<MovieSearchResult>,
     selected_movie_id: Option<i64>,
+    selected_movies_bulk: HashSet<i64>,
+
+    // Manual Magnet / .torrent upload state (Downloads screen)
+    manual_torrent_open: bool,
+    manual_magnet_input: String,
+    manual_torrent_busy: bool,
+    manual_torrent_error: Option<String>,
 
     // Torrent Search Modal state
     torrent_search_ctx: Option<TorrentSearchContext>,
@@ -287,7 +321,27 @@ pub struct NightfeedApp {
     // Logs state
     log_path: Option<PathBuf>,
     log_text: String,
+    log_size_bytes: u64,
     log_filter: String,
+    log_newest_bottom: bool,
+    log_live: bool,
+    last_log_poll: std::time::Instant,
+
+    // Live TV FFmpeg installer & auto-refresh state
+    ffmpeg_downloading: bool,
+    ffmpeg_progress: Option<u8>,
+    last_livetv_auto_refresh: std::time::Instant,
+    startup_livetv_checked: bool,
+
+    // Telegram daily briefing scheduler
+    last_briefing_check: std::time::Instant,
+    startup_briefing_checked: bool,
+
+    // Built-in Plex Control view state
+    plex_status: PlexStatus,
+    plex_loading: bool,
+    plex_token_input: String,
+    plex_loaded_once: bool,
 
     // Milestone 3 UI state (Live TV, Telegram, Portal, FTP)
     livetv_tab: LiveTvSubTab,
@@ -407,12 +461,22 @@ impl NightfeedApp {
 
         let rt = runtimes.media;
 
+        // Sync Windows Launch-on-Startup & Crash Watchdog off the UI thread
+        {
+            let startup = data.settings.launch_on_startup;
+            let watchdog = data.settings.restart_on_crash;
+            rt.spawn_blocking(move || {
+                sys_win::sync_launch_on_startup(startup);
+                sys_win::sync_crash_watchdog(watchdog);
+            });
+        }
+
         // Load initial log tail off the UI thread
         {
             let tx = bg_tx.clone();
             rt.spawn_blocking(move || {
-                let (p, t) = read_latest_log_tail(400);
-                let _ = tx.send(BgEvent::LogsLoaded(p, t));
+                let (p, t, sz) = read_latest_log_tail_with_size(600);
+                let _ = tx.send(BgEvent::LogsLoaded(p, t, sz));
             });
         }
 
@@ -530,15 +594,28 @@ impl NightfeedApp {
             pending_add_show: None,
             selected_show_id: None,
             selected_season: None,
+            selected_shows_bulk: HashSet::new(),
             refreshing_all: false,
             refresh_progress: (0, 0),
             scanning_disks: true,
+            scan_modal_open: false,
+            scan_scope: ScanScope::Both,
+            scan_running: false,
+            scan_importing: false,
+            scan_progress_msg: String::new(),
+            scan_preview: None,
+            scan_import_result: None,
             movie_filter: MovieFilter::All,
             movie_query: String::new(),
             movie_search_input: String::new(),
             movie_searching: false,
             movie_search_results: Vec::new(),
             selected_movie_id: None,
+            selected_movies_bulk: HashSet::new(),
+            manual_torrent_open: false,
+            manual_magnet_input: String::new(),
+            manual_torrent_busy: false,
+            manual_torrent_error: None,
             torrent_search_ctx: None,
             torrent_searching: false,
             torrent_results: Vec::new(),
@@ -568,7 +645,25 @@ impl NightfeedApp {
             ovpn_error: None,
             log_path: None,
             log_text: String::new(),
+            log_size_bytes: 0,
             log_filter: String::new(),
+            log_newest_bottom: true,
+            log_live: false,
+            last_log_poll: std::time::Instant::now(),
+            ffmpeg_downloading: false,
+            ffmpeg_progress: None,
+            last_livetv_auto_refresh: std::time::Instant::now(),
+            startup_livetv_checked: false,
+            last_briefing_check: std::time::Instant::now(),
+            startup_briefing_checked: false,
+            plex_status: PlexStatus::default(),
+            plex_loading: false,
+            plex_token_input: addon_settings_cache
+                .get("nightfeed.plex-control")
+                .and_then(|m| m.get("plexToken"))
+                .cloned()
+                .unwrap_or_default(),
+            plex_loaded_once: false,
             livetv_tab: LiveTvSubTab::Iptv,
             livetv_refreshing: false,
             livetv_search: String::new(),
@@ -639,8 +734,8 @@ impl NightfeedApp {
         let tx = self.bg_tx.clone();
         let c = ctx.clone();
         self.rt.spawn_blocking(move || {
-            let (p, t) = read_latest_log_tail(400);
-            let _ = tx.send(BgEvent::LogsLoaded(p, t));
+            let (p, t, sz) = read_latest_log_tail_with_size(600);
+            let _ = tx.send(BgEvent::LogsLoaded(p, t, sz));
             c.request_repaint();
         });
     }
@@ -880,6 +975,8 @@ impl NightfeedApp {
                             candidates,
                             tried_hashes: next_tried,
                             resume_work_dir: None,
+                            torrent_bytes: None,
+                            source_torrent_file: None,
                         });
                     } else {
                         self.set_toast(
@@ -1336,10 +1433,223 @@ impl NightfeedApp {
                     };
                     self.set_toast(msg, !found);
                 }
-                BgEvent::LogsLoaded(p, t) => {
+                BgEvent::LogsLoaded(p, t, sz) => {
                     self.log_path = p;
                     self.log_text = t;
+                    self.log_size_bytes = sz;
                 }
+                BgEvent::FolderScanProgress(msg) => {
+                    self.scan_progress_msg = msg;
+                }
+                BgEvent::FolderScanPreviewReady(preview) => {
+                    self.scan_running = false;
+                    self.scan_progress_msg.clear();
+                    self.scan_preview = Some(preview);
+                }
+                BgEvent::FolderScanImportDone(outcome) => {
+                    self.scan_importing = false;
+                    self.scan_progress_msg.clear();
+                    for (k, v) in &outcome.new_overrides {
+                        self.data.episode_overrides.insert(k.clone(), v.clone());
+                    }
+                    for s in &outcome.added_shows {
+                        if let Some(pos) =
+                            self.data.shows.iter().position(|x| x.tmdb_id == s.tmdb_id)
+                        {
+                            self.data.shows[pos] = s.clone();
+                        } else {
+                            self.data.shows.push(s.clone());
+                        }
+                    }
+                    for m in &outcome.added_movies {
+                        if let Some(pos) =
+                            self.data.movies.iter().position(|x| x.tmdb_id == m.tmdb_id)
+                        {
+                            self.data.movies[pos] = m.clone();
+                        } else {
+                            self.data.movies.push(m.clone());
+                        }
+                    }
+                    self.data
+                        .shows
+                        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                    self.data
+                        .movies
+                        .sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+                    let added_cnt = outcome.added_shows.len() + outcome.added_movies.len();
+                    if added_cnt > 0 {
+                        self.persist();
+                    }
+                    self.set_toast(
+                        format!(
+                            "Imported {} item(s) ({} failed)",
+                            added_cnt, outcome.failed
+                        ),
+                        outcome.failed > 0 && added_cnt == 0,
+                    );
+                    self.scan_import_result = Some(outcome);
+                }
+                BgEvent::ManualTorrentResolved(res) => {
+                    self.manual_torrent_busy = false;
+                    match res {
+                        Ok((parsed, opt_show, opt_movie)) => {
+                            self.manual_torrent_error = None;
+                            if let Some(show) = opt_show {
+                                if !self.data.shows.iter().any(|s| s.tmdb_id == show.tmdb_id) {
+                                    self.data.shows.push(show.clone());
+                                    self.data.shows.sort_by(|a, b| {
+                                        a.name.to_lowercase().cmp(&b.name.to_lowercase())
+                                    });
+                                    self.persist();
+                                }
+                                let root = self
+                                    .data
+                                    .settings
+                                    .library_roots
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_else(|| self.data.settings.library_root.clone());
+                                if root.trim().is_empty() {
+                                    self.manual_torrent_error =
+                                        Some("Set a TV folder in Settings first".into());
+                                } else {
+                                    let sn = parsed.season.unwrap_or(1);
+                                    let en = parsed.episode.unwrap_or(1);
+                                    let ep_title = show
+                                        .seasons
+                                        .iter()
+                                        .find(|s| s.season_number == sn)
+                                        .and_then(|s| {
+                                            s.episodes.iter().find(|e| e.episode_number == en)
+                                        })
+                                        .map(|e| e.name.clone())
+                                        .unwrap_or_else(|| format!("Episode {}", en));
+                                    let quality = QualityRules::for_episode(
+                                        &self.data.settings,
+                                        Some(&show),
+                                    )
+                                    .ignoring_min_size();
+                                    self.launch_download_request(StartDownloadRequest {
+                                        magnet: parsed.magnet,
+                                        target: DownloadTarget::Episode {
+                                            show,
+                                            season: sn,
+                                            episode: en,
+                                            episode_title: ep_title,
+                                            library_root: root,
+                                        },
+                                        quality,
+                                        candidates: Vec::new(),
+                                        tried_hashes: Vec::new(),
+                                        resume_work_dir: None,
+                                        torrent_bytes: parsed.torrent_bytes,
+                                        source_torrent_file: parsed.source_torrent_file,
+                                    });
+                                    self.manual_magnet_input.clear();
+                                    self.set_toast(
+                                        format!("Started manual download: {}", parsed.display_name),
+                                        false,
+                                    );
+                                }
+                            } else if let Some(movie) = opt_movie {
+                                if !self.data.movies.iter().any(|m| m.tmdb_id == movie.tmdb_id) {
+                                    self.data.movies.push(movie.clone());
+                                    self.data.movies.sort_by(|a, b| {
+                                        a.title.to_lowercase().cmp(&b.title.to_lowercase())
+                                    });
+                                    self.persist();
+                                }
+                                let root = self
+                                    .data
+                                    .settings
+                                    .movie_library_roots
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        self.data.settings.movie_library_root.clone()
+                                    });
+                                if root.trim().is_empty() {
+                                    self.manual_torrent_error =
+                                        Some("Set a Movie folder in Settings first".into());
+                                } else {
+                                    let quality = QualityRules::for_movie(
+                                        &self.data.settings,
+                                        Some(&movie),
+                                    )
+                                    .ignoring_min_size();
+                                    self.launch_download_request(StartDownloadRequest {
+                                        magnet: parsed.magnet,
+                                        target: DownloadTarget::Movie {
+                                            movie,
+                                            movie_root: root,
+                                        },
+                                        quality,
+                                        candidates: Vec::new(),
+                                        tried_hashes: Vec::new(),
+                                        resume_work_dir: None,
+                                        torrent_bytes: parsed.torrent_bytes,
+                                        source_torrent_file: parsed.source_torrent_file,
+                                    });
+                                    self.manual_magnet_input.clear();
+                                    self.set_toast(
+                                        format!("Started manual download: {}", parsed.display_name),
+                                        false,
+                                    );
+                                }
+                            } else {
+                                self.manual_torrent_error = Some(format!(
+                                    "Could not match '{}' to a TV show or Movie on TVMaze/IMDb",
+                                    parsed.parsed_title
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            self.manual_torrent_error = Some(e);
+                        }
+                    }
+                }
+                BgEvent::TrailerFetched(res) => match res {
+                    Ok(url) => {
+                        if let Err(e) = open::that(&url) {
+                            self.set_toast(format!("Could not open trailer: {}", e), true);
+                        } else {
+                            self.set_toast("Opened trailer", false);
+                        }
+                    }
+                    Err(e) => self.set_toast(format!("Trailer lookup failed: {}", e), true),
+                },
+                BgEvent::FfmpegDownloadProgress(pct) => {
+                    self.ffmpeg_progress = Some(pct);
+                }
+                BgEvent::FfmpegInstalled(res) => {
+                    self.ffmpeg_downloading = false;
+                    self.ffmpeg_progress = None;
+                    match res {
+                        Ok(path) => {
+                            self.data.settings.live_tv_ffmpeg_path =
+                                path.to_string_lossy().to_string();
+                            self.persist();
+                            self.set_toast(
+                                format!("FFmpeg installed ({})", path.display()),
+                                false,
+                            );
+                        }
+                        Err(e) => {
+                            self.set_toast(format!("FFmpeg install failed: {}", e), true);
+                        }
+                    }
+                }
+                BgEvent::PlexStatusLoaded(st) => {
+                    self.plex_loading = false;
+                    self.plex_status = st;
+                }
+                BgEvent::PlexActionDone(res) => match res {
+                    Ok(msg) => {
+                        self.set_toast(msg, false);
+                        self.refresh_plex_status(ctx);
+                    }
+                    Err(e) => self.set_toast(e, true),
+                },
             }
             ctx.request_repaint();
         }
@@ -1465,6 +1775,8 @@ impl NightfeedApp {
                                     candidates: Vec::new(),
                                     tried_hashes: Vec::new(),
                                     resume_work_dir: None,
+                                    torrent_bytes: None,
+                                    source_torrent_file: None,
                                 });
                             }
                         } else {
@@ -1520,6 +1832,8 @@ impl NightfeedApp {
                                     candidates: Vec::new(),
                                     tried_hashes: Vec::new(),
                                     resume_work_dir: None,
+                                    torrent_bytes: None,
+                                    source_torrent_file: None,
                                 });
                             }
                         } else {
@@ -1532,6 +1846,27 @@ impl NightfeedApp {
                 McpEvent::CancelDownload { id } => self.engine.cancel(&id),
                 McpEvent::ResolveRequest { id, action } => {
                     self.resolve_request_by_id(ctx, &id, &action, None);
+                }
+                McpEvent::RefreshShow { maze_id } => {
+                    self.fetch_show(ctx, maze_id, false);
+                }
+                McpEvent::RefreshMovie { movie_id } => {
+                    if let Some(m) = self
+                        .data
+                        .movies
+                        .iter()
+                        .find(|x| x.tmdb_id == movie_id)
+                        .cloned()
+                    {
+                        self.fetch_movie(
+                            ctx,
+                            m.tmdb_id,
+                            Some(m.title),
+                            m.poster_path,
+                            m.release_year,
+                            false,
+                        );
+                    }
                 }
             }
             ctx.request_repaint();
@@ -1705,6 +2040,8 @@ impl NightfeedApp {
                         candidates,
                         tried_hashes: tried_list,
                         resume_work_dir: None,
+                        torrent_bytes: None,
+                        source_torrent_file: None,
                     });
                     self.set_toast(format!("Started: {}", best.title), false);
                     self.tab = Tab::Downloads;
@@ -1764,6 +2101,8 @@ impl NightfeedApp {
                         candidates,
                         tried_hashes: tried_list,
                         resume_work_dir: None,
+                        torrent_bytes: None,
+                        source_torrent_file: None,
                     });
                     self.set_toast(format!("Started: {}", best.title), false);
                     self.tab = Tab::Downloads;
@@ -1932,6 +2271,8 @@ impl NightfeedApp {
                                 candidates: Vec::new(),
                                 tried_hashes: d.tried_info_hashes,
                                 resume_work_dir: resume_dir,
+                                torrent_bytes: None,
+                                source_torrent_file: None,
                             });
                             resumed += 1;
                         }
@@ -1961,6 +2302,8 @@ impl NightfeedApp {
                             candidates: Vec::new(),
                             tried_hashes: d.tried_info_hashes,
                             resume_work_dir: resume_dir,
+                            torrent_bytes: None,
+                            source_torrent_file: None,
                         });
                         resumed += 1;
                     }
@@ -2017,6 +2360,292 @@ impl NightfeedApp {
                 }
             }
         }
+
+        // 3. Telegram daily briefing (20s after boot, then every 15 minutes — matches Electron)
+        if self.data.settings.telegram_enabled && self.data.settings.telegram_daily_briefing {
+            let due = (!self.startup_briefing_checked && self.started_at.elapsed().as_secs() >= 20)
+                || self.last_briefing_check.elapsed().as_secs() >= 15 * 60;
+            if due {
+                self.startup_briefing_checked = true;
+                self.last_briefing_check = std::time::Instant::now();
+                let settings_c = self.data.settings.clone();
+                let history: Vec<serde_json::Value> = self
+                    .data
+                    .extra
+                    .get("downloadHistory")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                self.rt.spawn(async move {
+                    let _ = telegram::maybe_send_daily_briefing(&settings_c, &history).await;
+                });
+            }
+        }
+
+        // 4. Live TV 12-hour automatic IPTV/XMLTV refresh (plus startup check 10s after boot if stale)
+        if self.data.settings.live_tv_enabled
+            && self.data.settings.live_tv_source_type != "none"
+            && !self.livetv_refreshing
+        {
+            let stale_on_boot = !self.startup_livetv_checked
+                && self.started_at.elapsed().as_secs() >= 10
+                && live_tv::xmltv_cache_age_secs()
+                    .map(|age| age > 12 * 3600)
+                    .unwrap_or(true);
+            let periodic_due = self.last_livetv_auto_refresh.elapsed().as_secs() >= 12 * 3600;
+            if !self.startup_livetv_checked && self.started_at.elapsed().as_secs() >= 10 {
+                self.startup_livetv_checked = true;
+            }
+            if stale_on_boot || periodic_due {
+                self.last_livetv_auto_refresh = std::time::Instant::now();
+                append_log("livetv", "Running scheduled 12h IPTV / XMLTV refresh");
+                self.refresh_live_tv(ctx);
+            }
+        }
+
+        // 5. Activity Log live auto-refresh when viewing Logs with Live enabled
+        if self.tab == Tab::Logs && self.log_live && self.last_log_poll.elapsed().as_secs() >= 3 {
+            self.last_log_poll = std::time::Instant::now();
+            self.reload_logs_async(ctx);
+        }
+    }
+
+    fn open_folder_scan_modal(&mut self, scope: ScanScope) {
+        self.scan_modal_open = true;
+        self.scan_scope = scope;
+        self.scan_preview = None;
+        self.scan_import_result = None;
+        self.scan_progress_msg.clear();
+    }
+
+    fn start_folder_scan(&mut self, ctx: &egui::Context) {
+        if self.scan_running || self.scan_importing {
+            return;
+        }
+        self.scan_running = true;
+        self.scan_preview = None;
+        self.scan_import_result = None;
+        self.scan_progress_msg = "Scanning configured library folders…".into();
+        let scope = self.scan_scope;
+        let settings = self.data.settings.clone();
+        let shows = self.data.shows.clone();
+        let movies = self.data.movies.clone();
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let tx_p = tx.clone();
+            let c_p = c.clone();
+            let preview = library_scan::scan_library_folders(
+                scope,
+                settings,
+                shows,
+                movies,
+                move |msg| {
+                    let _ = tx_p.send(BgEvent::FolderScanProgress(msg));
+                    c_p.request_repaint();
+                },
+            )
+            .await;
+            let _ = tx.send(BgEvent::FolderScanPreviewReady(preview));
+            c.request_repaint();
+        });
+    }
+
+    fn start_folder_scan_import(&mut self, ctx: &egui::Context) {
+        if self.scan_importing || self.scan_running {
+            return;
+        }
+        let Some(ref preview) = self.scan_preview else {
+            return;
+        };
+        let items = preview.candidates.clone();
+        self.scan_importing = true;
+        self.scan_progress_msg = "Importing selected items…".into();
+        let settings = self.data.settings.clone();
+        let overrides = self.data.episode_overrides.clone();
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let tx_p = tx.clone();
+            let c_p = c.clone();
+            let outcome = library_scan::import_scan_candidates(
+                items,
+                settings,
+                overrides,
+                move |msg| {
+                    let _ = tx_p.send(BgEvent::FolderScanProgress(msg));
+                    c_p.request_repaint();
+                },
+            )
+            .await;
+            let _ = tx.send(BgEvent::FolderScanImportDone(outcome));
+            c.request_repaint();
+        });
+    }
+
+    fn start_manual_torrent_resolve(
+        &mut self,
+        ctx: &egui::Context,
+        parsed: Result<ParsedManualTorrent, String>,
+    ) {
+        if self.manual_torrent_busy {
+            return;
+        }
+        let parsed = match parsed {
+            Ok(p) => p,
+            Err(e) => {
+                self.manual_torrent_error = Some(e);
+                return;
+            }
+        };
+        if !self.ensure_vpn_allows_torrents() {
+            return;
+        }
+        self.manual_torrent_busy = true;
+        self.manual_torrent_error = None;
+        let shows = self.data.shows.clone();
+        let movies = self.data.movies.clone();
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let is_ep = parsed.season.is_some() && parsed.episode.is_some();
+            let q = parsed.parsed_title.trim().to_string();
+            let norm = |s: &str| {
+                s.chars()
+                    .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+                    .collect::<String>()
+                    .to_ascii_lowercase()
+            };
+            let q_norm = norm(&q);
+            let res: Result<(ParsedManualTorrent, Option<Show>, Option<Movie>), String> = if is_ep {
+                let existing = shows
+                    .iter()
+                    .find(|s| !q_norm.is_empty() && norm(&s.name) == q_norm)
+                    .cloned();
+                if let Some(s) = existing {
+                    Ok((parsed, Some(s), None))
+                } else {
+                    match tvmaze::search_shows(&q).await {
+                        Ok(hits) if !hits.is_empty() => {
+                            match tvmaze::fetch_show_with_episodes(hits[0].id).await {
+                                Ok(s) => Ok((parsed, Some(s), None)),
+                                Err(e) => Err(format!("Could not fetch TVMaze show: {}", e)),
+                            }
+                        }
+                        _ => Ok((parsed, None, None)),
+                    }
+                }
+            } else {
+                let existing = movies
+                    .iter()
+                    .find(|m| !q_norm.is_empty() && norm(&m.title) == q_norm)
+                    .cloned();
+                if let Some(m) = existing {
+                    Ok((parsed, None, Some(m)))
+                } else {
+                    let mq = match parsed.year {
+                        Some(y) => format!("{} {}", q, y),
+                        None => q.clone(),
+                    };
+                    match imdb::search_movies(&mq).await {
+                        Ok(hits) if !hits.is_empty() => {
+                            let h = &hits[0];
+                            match imdb::fetch_movie_detail(
+                                h.id,
+                                Some(&h.title),
+                                h.poster_url.clone(),
+                                h.release_year,
+                            )
+                            .await
+                            {
+                                Ok(m) => Ok((parsed, None, Some(m))),
+                                Err(e) => Err(format!("Could not fetch IMDb movie: {}", e)),
+                            }
+                        }
+                        _ => Ok((parsed, None, None)),
+                    }
+                }
+            };
+            let _ = tx.send(BgEvent::ManualTorrentResolved(res));
+            c.request_repaint();
+        });
+    }
+
+    fn open_trailer_for_imdb(&mut self, ctx: &egui::Context, imdb_id: Option<String>, fallback_query: String) {
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = if let Some(id) = imdb_id.filter(|s| !s.trim().is_empty()) {
+                imdb::fetch_trailer_url(&id).await.map_err(|e| e.to_string())
+            } else {
+                Ok(format!(
+                    "https://www.imdb.com/find/?q={}",
+                    urlencoding::encode(&fallback_query)
+                ))
+            };
+            let _ = tx.send(BgEvent::TrailerFetched(res));
+            c.request_repaint();
+        });
+    }
+
+    fn start_ffmpeg_download(&mut self, ctx: &egui::Context) {
+        if self.ffmpeg_downloading {
+            return;
+        }
+        self.ffmpeg_downloading = true;
+        self.ffmpeg_progress = Some(0);
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let tx_p = tx.clone();
+            let c_p = c.clone();
+            let res = live_tv::download_and_install_ffmpeg(move |pct| {
+                let _ = tx_p.send(BgEvent::FfmpegDownloadProgress(pct));
+                c_p.request_repaint();
+            })
+            .await
+            .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::FfmpegInstalled(res));
+            c.request_repaint();
+        });
+    }
+
+    fn refresh_plex_status(&mut self, ctx: &egui::Context) {
+        if self.plex_loading {
+            return;
+        }
+        self.plex_loading = true;
+        self.plex_loaded_once = true;
+        let token = self.plex_token_input.clone();
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let st = plex_control::query_plex_status(token).await;
+            let _ = tx.send(BgEvent::PlexStatusLoaded(st));
+            c.request_repaint();
+        });
+    }
+
+    fn run_plex_action(&mut self, ctx: &egui::Context, action: &'static str) {
+        let exe = self.plex_status.exe_path.clone();
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let res = match action {
+                "start" => plex_control::start_plex(exe.as_deref())
+                    .map(|_| "Started Plex Media Server".into()),
+                "stop" => plex_control::stop_plex(false)
+                    .map(|_| "Stopped Plex Media Server".into()),
+                "kill" => plex_control::stop_plex(true)
+                    .map(|_| "Killed Plex Media Server".into()),
+                "restart" => plex_control::restart_plex(exe.as_deref())
+                    .map(|_| "Restarted Plex Media Server".into()),
+                _ => Err(anyhow::anyhow!("Unknown Plex action")),
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::PlexActionDone(res));
+            c.request_repaint();
+        });
     }
 
     fn start_tv_search(&mut self, ctx: &egui::Context) {
@@ -2464,6 +3093,8 @@ impl NightfeedApp {
                                 (pending_req > 0).then_some(pending_req),
                             ),
                             (Tab::LiveTv, NavIcon::LiveTv, "Live TV", None),
+                            (Tab::LibraryCount, NavIcon::Library, "Library count", None),
+                            (Tab::Plex, NavIcon::LiveTv, "Plex", None),
                             (Tab::Addons, NavIcon::Addons, "Addons", None),
                         ],
                     ),
@@ -2566,6 +3197,8 @@ impl NightfeedApp {
                             } else if tab == Tab::Addons {
                                 self.installed_addons = addons::list_installed_addons();
                                 self.addon_settings_cache = addons::read_addon_settings();
+                            } else if tab == Tab::Plex && !self.plex_loaded_once {
+                                self.refresh_plex_status(ui.ctx());
                             }
                         }
                         ui.add_space(2.0);
@@ -3482,6 +4115,8 @@ impl NightfeedApp {
                             candidates,
                             tried_hashes: Vec::new(),
                             resume_work_dir: None,
+                            torrent_bytes: None,
+                            source_torrent_file: None,
                         });
                         self.set_toast(format!("Started: {}", pick.title), false);
                         close_panel = true;
@@ -3511,6 +4146,8 @@ impl NightfeedApp {
                             candidates,
                             tried_hashes: Vec::new(),
                             resume_work_dir: None,
+                            torrent_bytes: None,
+                            source_torrent_file: None,
                         });
                         self.set_toast(format!("Started: {}", pick.title), false);
                         close_panel = true;
@@ -3573,6 +4210,9 @@ impl NightfeedApp {
                 } else if soft_btn(ui, "Scan disks").clicked() {
                     let ctx = ui.ctx().clone();
                     self.start_local_disk_scan(&ctx, true);
+                }
+                if soft_btn(ui, "Scan folders…").clicked() {
+                    self.open_folder_scan_modal(ScanScope::Tv);
                 }
             });
         });
@@ -3717,6 +4357,124 @@ impl NightfeedApp {
             .cloned()
             .collect();
 
+        // Bulk action bar when 1+ TV shows are checked
+        if !self.selected_shows_bulk.is_empty() {
+            let sel_cnt = self.selected_shows_bulk.len();
+            let vis_ids: Vec<i64> = filtered.iter().map(|s| s.tmdb_id).collect();
+            let mut bulk_act: Option<&'static str> = None;
+            card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(text_semibold(
+                        format!("{} selected · {} visible", sel_cnt, vis_ids.len()),
+                        13.0,
+                    ));
+                    ui.add_space(6.0);
+                    if small_soft_btn(ui, "Select all visible").clicked() {
+                        for id in &vis_ids {
+                            self.selected_shows_bulk.insert(*id);
+                        }
+                    }
+                    if small_ghost_btn(ui, "Clear").clicked() {
+                        self.selected_shows_bulk.clear();
+                    }
+                    ui.add_space(8.0);
+                    if small_soft_btn(ui, "Pause monitoring").clicked() {
+                        bulk_act = Some("pause");
+                    }
+                    if small_soft_btn(ui, "Resume monitoring").clicked() {
+                        bulk_act = Some("resume");
+                    }
+                    if small_soft_btn(ui, "Ignore missing").clicked() {
+                        bulk_act = Some("ignore_missing");
+                    }
+                    if small_soft_btn(ui, "Want ignored").clicked() {
+                        bulk_act = Some("want_ignored");
+                    }
+                    if danger_btn(ui, "Remove").clicked() {
+                        bulk_act = Some("remove");
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            if let Some(act) = bulk_act {
+                let ids: HashSet<i64> = self.selected_shows_bulk.clone();
+                match act {
+                    "pause" => {
+                        for s in &mut self.data.shows {
+                            if ids.contains(&s.tmdb_id) {
+                                s.monitored = Some(false);
+                            }
+                        }
+                        self.persist();
+                        self.set_toast(format!("Paused monitoring on {} show(s)", ids.len()), false);
+                    }
+                    "resume" => {
+                        for s in &mut self.data.shows {
+                            if ids.contains(&s.tmdb_id) {
+                                s.monitored = Some(true);
+                            }
+                        }
+                        self.persist();
+                        self.set_toast(format!("Resumed monitoring on {} show(s)", ids.len()), false);
+                    }
+                    "ignore_missing" => {
+                        let mut n = 0usize;
+                        for s in &mut self.data.shows {
+                            if !ids.contains(&s.tmdb_id) {
+                                continue;
+                            }
+                            for se in &mut s.seasons {
+                                for ep in &mut se.episodes {
+                                    if ep.status == "missing" || ep.status == "aired" {
+                                        ep.status = "ignored".into();
+                                        self.data.episode_overrides.insert(
+                                            episode_key(s.tmdb_id, ep.season_number, ep.episode_number),
+                                            "ignored".into(),
+                                        );
+                                        n += 1;
+                                    }
+                                }
+                            }
+                        }
+                        self.persist();
+                        self.set_toast(format!("Marked {} missing episode(s) as Ignored", n), false);
+                    }
+                    "want_ignored" => {
+                        let mut n = 0usize;
+                        for s in &mut self.data.shows {
+                            if !ids.contains(&s.tmdb_id) {
+                                continue;
+                            }
+                            for se in &mut s.seasons {
+                                for ep in &mut se.episodes {
+                                    if ep.status == "ignored" {
+                                        ep.status = "missing".into();
+                                        self.data.episode_overrides.insert(
+                                            episode_key(s.tmdb_id, ep.season_number, ep.episode_number),
+                                            "missing".into(),
+                                        );
+                                        n += 1;
+                                    }
+                                }
+                            }
+                        }
+                        self.persist();
+                        self.set_toast(format!("Marked {} ignored episode(s) as Missing", n), false);
+                    }
+                    "remove" => {
+                        self.data.shows.retain(|s| !ids.contains(&s.tmdb_id));
+                        self.selected_shows_bulk.clear();
+                        self.persist();
+                        self.set_toast(
+                            format!("Removed {} show(s) from Nightfeed (files kept)", ids.len()),
+                            false,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         if filtered.is_empty() {
             card(ui, |ui| {
                 ui.label(text_dim("No matching shows in your library.", 13.5));
@@ -3747,10 +4505,12 @@ impl NightfeedApp {
                         };
                         let paused = show.monitored == Some(false);
 
+                        let is_selected = self.selected_shows_bulk.contains(&show.tmdb_id);
+                        let card_border = if is_selected { GOLD } else { BORDER };
                         let frame_resp = Frame::none()
                             .fill(BG_CARD)
                             .rounding(Rounding::same(10.0))
-                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .stroke(Stroke::new(if is_selected { 1.5_f32 } else { 1.0_f32 }, card_border))
                             .shadow(Shadow {
                                 offset: Vec2::new(0.0, 6.0),
                                 blur: 16.0,
@@ -3775,6 +4535,39 @@ impl NightfeedApp {
                                         },
                                     );
                                     let p_rect = p_resp.rect;
+                                    // Top-left bulk selection checkbox pill
+                                    let cb_rect = egui::Rect::from_min_size(
+                                        egui::pos2(p_rect.left() + 8.0, p_rect.top() + 8.0),
+                                        Vec2::new(20.0, 20.0),
+                                    );
+                                    let cb_resp = ui.interact(
+                                        cb_rect,
+                                        ui.make_persistent_id(("tv_sel_cb", show.tmdb_id)),
+                                        egui::Sense::click(),
+                                    );
+                                    if is_selected || cb_resp.hovered() || p_resp.hovered() || !self.selected_shows_bulk.is_empty() {
+                                        let cb_bg = if is_selected {
+                                            GOLD
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(18, 19, 24, 210)
+                                        };
+                                        ui.painter().rect(
+                                            cb_rect,
+                                            Rounding::same(5.0),
+                                            cb_bg,
+                                            Stroke::new(1.0_f32, if is_selected { GOLD } else { BORDER_STRONG }),
+                                        );
+                                        if is_selected {
+                                            ui.painter().text(
+                                                cb_rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                "✓",
+                                                egui::FontId::new(12.0, font_bold()),
+                                                GOLD_INK,
+                                            );
+                                        }
+                                    }
+                                    let cb_clicked = cb_resp.clicked();
                                     // Subtle bottom vignette blending artwork cleanly into card footer
                                     let vig_rect = egui::Rect::from_min_max(
                                         egui::pos2(p_rect.left(), p_rect.bottom() - 40.0),
@@ -3874,14 +4667,15 @@ impl NightfeedApp {
                                                 });
                                             });
                                         });
-                                    p_resp
+                                    (p_resp, cb_clicked)
                                 })
                                 .inner
                             });
                         let card_rect = frame_resp.response.rect;
-                        let clicked = frame_resp.inner.clicked()
+                        let (p_resp, cb_clicked) = frame_resp.inner;
+                        let clicked = p_resp.clicked()
                             || frame_resp.response.interact(egui::Sense::click()).clicked();
-                        let hovered = frame_resp.inner.hovered() || frame_resp.response.hovered();
+                        let hovered = p_resp.hovered() || frame_resp.response.hovered();
                         if hovered {
                             ui.painter().rect_stroke(
                                 card_rect,
@@ -3890,7 +4684,11 @@ impl NightfeedApp {
                             );
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        if clicked {
+                        if cb_clicked || (clicked && !self.selected_shows_bulk.is_empty()) {
+                            if !self.selected_shows_bulk.remove(&show.tmdb_id) {
+                                self.selected_shows_bulk.insert(show.tmdb_id);
+                            }
+                        } else if clicked {
                             self.selected_show_id = Some(show.tmdb_id);
                             self.selected_season = show.seasons.last().map(|s| s.season_number);
                         }
@@ -3909,8 +4707,12 @@ impl NightfeedApp {
 
         let mut remove_clicked = false;
         let mut refresh_clicked = false;
+        let mut trailer_clicked = false;
         let mut toggle_monitor = false;
         let mut new_res: Option<String> = None;
+        let mut new_min_res: Option<String> = None;
+        let mut new_min_sizes: Option<(Option<u64>, Option<u64>, Option<u64>)> = None;
+        let mut new_lib_path: Option<Option<String>> = None;
         let mut ep_override: Option<(i32, i32, String)> = None;
         let mut season_bulk_override: Option<(i32, String)> = None;
         let mut search_ep: Option<(i32, i32, String, bool)> = None;
@@ -3931,6 +4733,9 @@ impl NightfeedApp {
                 }
                 if soft_btn(ui, "Refresh metadata").clicked() {
                     refresh_clicked = true;
+                }
+                if soft_btn(ui, "Trailer").clicked() {
+                    trailer_clicked = true;
                 }
             });
         });
@@ -4099,6 +4904,95 @@ impl NightfeedApp {
                                             });
                                         if chosen != current {
                                             new_res = Some(chosen);
+                                        }
+                                        ui.add_space(12.0);
+                                        ui.label(text_muted("Minimum", 12.0));
+                                        let cur_min =
+                                            show.minimum_resolution.clone().unwrap_or_default();
+                                        let mut chosen_min = cur_min.clone();
+                                        egui::ComboBox::from_id_salt("show_min_res")
+                                            .width(114.0)
+                                            .selected_text(if chosen_min.is_empty() {
+                                                "Use global"
+                                            } else {
+                                                &chosen_min
+                                            })
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut chosen_min,
+                                                    String::new(),
+                                                    "Use global",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut chosen_min,
+                                                    "720p".into(),
+                                                    "720p",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut chosen_min,
+                                                    "1080p".into(),
+                                                    "1080p",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut chosen_min,
+                                                    "2160p".into(),
+                                                    "2160p",
+                                                );
+                                            });
+                                        if chosen_min != cur_min {
+                                            new_min_res = Some(chosen_min);
+                                        }
+                                    });
+
+                                    ui.add_space(8.0);
+                                    // Per-show min file size (MB) + Library folder override
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(text_muted("Min size (MB, 0=global):", 11.5));
+                                        let mut s720 = show.min_size_mb_720p.unwrap_or(0);
+                                        let mut s1080 = show.min_size_mb_1080p.unwrap_or(0);
+                                        let mut s2160 = show.min_size_mb_2160p.unwrap_or(0);
+                                        let mut sz_changed = false;
+                                        ui.label(text_dim("720p", 11.5));
+                                        if num_edit_u64(ui, "sh_min720", &mut s720, 0, 50_000, 62.0) {
+                                            sz_changed = true;
+                                        }
+                                        ui.label(text_dim("1080p", 11.5));
+                                        if num_edit_u64(ui, "sh_min1080", &mut s1080, 0, 50_000, 62.0) {
+                                            sz_changed = true;
+                                        }
+                                        ui.label(text_dim("2160p", 11.5));
+                                        if num_edit_u64(ui, "sh_min2160", &mut s2160, 0, 50_000, 62.0) {
+                                            sz_changed = true;
+                                        }
+                                        if sz_changed {
+                                            new_min_sizes = Some((
+                                                (s720 > 0).then_some(s720),
+                                                (s1080 > 0).then_some(s1080),
+                                                (s2160 > 0).then_some(s2160),
+                                            ));
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(text_muted("Folder override", 11.5));
+                                        let mut lp_buf =
+                                            show.library_path.clone().unwrap_or_default();
+                                        let r = ui.add(input_singleline(
+                                            &mut lp_buf,
+                                            "Auto (from TV Library Roots)",
+                                            280.0,
+                                        ));
+                                        if r.lost_focus() && lp_buf != show.library_path.clone().unwrap_or_default() {
+                                            let trimmed = lp_buf.trim().to_string();
+                                            new_lib_path = Some((!trimmed.is_empty()).then_some(trimmed));
+                                        }
+                                        if small_soft_btn(ui, "Browse…").clicked() {
+                                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                                new_lib_path = Some(Some(dir.to_string_lossy().to_string()));
+                                            }
+                                        }
+                                        if show.library_path.is_some() && small_ghost_btn(ui, "Clear").clicked() {
+                                            new_lib_path = Some(None);
                                         }
                                     });
                                 });
@@ -4501,11 +5395,15 @@ impl NightfeedApp {
 
         if let Some((sn, en, title, auto_best)) = search_ep {
             let ctx = ui.ctx().clone();
-            self.open_episode_torrent_search(&ctx, show, sn, en, title, auto_best);
+            self.open_episode_torrent_search(&ctx, show.clone(), sn, en, title, auto_best);
         }
         if refresh_clicked {
             let ctx = ui.ctx().clone();
             self.fetch_show(&ctx, show_id, true);
+        }
+        if trailer_clicked {
+            let ctx = ui.ctx().clone();
+            self.open_trailer_for_imdb(&ctx, show.imdb_id.clone(), show.name.clone());
         }
         if toggle_monitor {
             if let Some(s) = self.data.shows.iter_mut().find(|x| x.tmdb_id == show_id) {
@@ -4516,6 +5414,27 @@ impl NightfeedApp {
         if let Some(res) = new_res {
             if let Some(s) = self.data.shows.iter_mut().find(|x| x.tmdb_id == show_id) {
                 s.preferred_resolution = if res.is_empty() { None } else { Some(res) };
+            }
+            self.persist();
+        }
+        if let Some(mres) = new_min_res {
+            if let Some(s) = self.data.shows.iter_mut().find(|x| x.tmdb_id == show_id) {
+                s.minimum_resolution = if mres.is_empty() { None } else { Some(mres) };
+            }
+            self.persist();
+        }
+        if let Some((m720, m1080, m2160)) = new_min_sizes {
+            if let Some(s) = self.data.shows.iter_mut().find(|x| x.tmdb_id == show_id) {
+                s.min_size_mb_720p = m720;
+                s.min_size_mb_1080p = m1080;
+                s.min_size_mb_2160p = m2160;
+            }
+            self.persist();
+        }
+        if let Some(lp) = new_lib_path {
+            if let Some(s) = self.data.shows.iter_mut().find(|x| x.tmdb_id == show_id) {
+                s.library_path = lp;
+                refresh_show_local_statuses(s, &self.data.settings, &self.data.episode_overrides);
             }
             self.persist();
         }
@@ -4582,6 +5501,9 @@ impl NightfeedApp {
                 {
                     let ctx = ui.ctx().clone();
                     self.start_auto_hunt(&ctx);
+                }
+                if soft_btn(ui, "Scan folders…").clicked() {
+                    self.open_folder_scan_modal(ScanScope::Movies);
                 }
             });
         });
@@ -4735,6 +5657,98 @@ impl NightfeedApp {
             .cloned()
             .collect();
 
+        // Bulk action bar when 1+ movies are checked
+        if !self.selected_movies_bulk.is_empty() {
+            let sel_cnt = self.selected_movies_bulk.len();
+            let vis_ids: Vec<i64> = filtered.iter().map(|m| m.tmdb_id).collect();
+            let mut bulk_act: Option<&'static str> = None;
+            card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(text_semibold(
+                        format!("{} selected · {} visible", sel_cnt, vis_ids.len()),
+                        13.0,
+                    ));
+                    ui.add_space(6.0);
+                    if small_soft_btn(ui, "Select all visible").clicked() {
+                        for id in &vis_ids {
+                            self.selected_movies_bulk.insert(*id);
+                        }
+                    }
+                    if small_ghost_btn(ui, "Clear").clicked() {
+                        self.selected_movies_bulk.clear();
+                    }
+                    ui.add_space(8.0);
+                    if small_soft_btn(ui, "Pause monitoring").clicked() {
+                        bulk_act = Some("pause");
+                    }
+                    if small_soft_btn(ui, "Resume monitoring").clicked() {
+                        bulk_act = Some("resume");
+                    }
+                    if small_soft_btn(ui, "Mark Missing").clicked() {
+                        bulk_act = Some("missing");
+                    }
+                    if small_soft_btn(ui, "Mark Downloaded").clicked() {
+                        bulk_act = Some("downloaded");
+                    }
+                    if danger_btn(ui, "Remove").clicked() {
+                        bulk_act = Some("remove");
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            if let Some(act) = bulk_act {
+                let ids = self.selected_movies_bulk.clone();
+                match act {
+                    "pause" => {
+                        for m in &mut self.data.movies {
+                            if ids.contains(&m.tmdb_id) {
+                                m.monitored = Some(false);
+                            }
+                        }
+                        self.persist();
+                        self.set_toast(format!("Paused monitoring on {} movie(s)", ids.len()), false);
+                    }
+                    "resume" => {
+                        for m in &mut self.data.movies {
+                            if ids.contains(&m.tmdb_id) {
+                                m.monitored = Some(true);
+                            }
+                        }
+                        self.persist();
+                        self.set_toast(format!("Resumed monitoring on {} movie(s)", ids.len()), false);
+                    }
+                    "missing" => {
+                        for m in &mut self.data.movies {
+                            if ids.contains(&m.tmdb_id) {
+                                m.status = "missing".into();
+                            }
+                        }
+                        self.persist();
+                        self.set_toast(format!("Marked {} movie(s) as Missing", ids.len()), false);
+                    }
+                    "downloaded" => {
+                        for m in &mut self.data.movies {
+                            if ids.contains(&m.tmdb_id) {
+                                m.status = "downloaded".into();
+                            }
+                        }
+                        self.persist();
+                        self.set_toast(format!("Marked {} movie(s) as Downloaded", ids.len()), false);
+                    }
+                    "remove" => {
+                        self.data.movies.retain(|m| !ids.contains(&m.tmdb_id));
+                        self.selected_movies_bulk.clear();
+                        self.persist();
+                        self.set_toast(
+                            format!("Removed {} movie(s) from Nightfeed (files kept)", ids.len()),
+                            false,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         if filtered.is_empty() {
             card(ui, |ui| {
                 ui.label(text_dim("No matching movies in your library.", 13.5));
@@ -4763,10 +5777,12 @@ impl NightfeedApp {
                         } else {
                             movie.status.as_str()
                         };
+                        let is_selected = self.selected_movies_bulk.contains(&movie.tmdb_id);
+                        let card_border = if is_selected { GOLD } else { BORDER };
                         let frame_resp = Frame::none()
                             .fill(BG_CARD)
                             .rounding(Rounding::same(10.0))
-                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .stroke(Stroke::new(if is_selected { 1.5_f32 } else { 1.0_f32 }, card_border))
                             .shadow(Shadow {
                                 offset: Vec2::new(0.0, 6.0),
                                 blur: 16.0,
@@ -4791,6 +5807,38 @@ impl NightfeedApp {
                                         },
                                     );
                                     let p_rect = p_resp.rect;
+                                    let cb_rect = egui::Rect::from_min_size(
+                                        egui::pos2(p_rect.left() + 8.0, p_rect.top() + 8.0),
+                                        Vec2::new(20.0, 20.0),
+                                    );
+                                    let cb_resp = ui.interact(
+                                        cb_rect,
+                                        ui.make_persistent_id(("mv_sel_cb", movie.tmdb_id)),
+                                        egui::Sense::click(),
+                                    );
+                                    if is_selected || cb_resp.hovered() || p_resp.hovered() || !self.selected_movies_bulk.is_empty() {
+                                        let cb_bg = if is_selected {
+                                            GOLD
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(18, 19, 24, 210)
+                                        };
+                                        ui.painter().rect(
+                                            cb_rect,
+                                            Rounding::same(5.0),
+                                            cb_bg,
+                                            Stroke::new(1.0_f32, if is_selected { GOLD } else { BORDER_STRONG }),
+                                        );
+                                        if is_selected {
+                                            ui.painter().text(
+                                                cb_rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                "✓",
+                                                egui::FontId::new(12.0, font_bold()),
+                                                GOLD_INK,
+                                            );
+                                        }
+                                    }
+                                    let cb_clicked = cb_resp.clicked();
                                     let vig_rect = egui::Rect::from_min_max(
                                         egui::pos2(p_rect.left(), p_rect.bottom() - 40.0),
                                         p_rect.right_bottom(),
@@ -4831,14 +5879,15 @@ impl NightfeedApp {
                                                 });
                                             });
                                         });
-                                    p_resp
+                                    (p_resp, cb_clicked)
                                 })
                                 .inner
                             });
                         let card_rect = frame_resp.response.rect;
-                        let clicked = frame_resp.inner.clicked()
+                        let (p_resp, cb_clicked) = frame_resp.inner;
+                        let clicked = p_resp.clicked()
                             || frame_resp.response.interact(egui::Sense::click()).clicked();
-                        let hovered = frame_resp.inner.hovered() || frame_resp.response.hovered();
+                        let hovered = p_resp.hovered() || frame_resp.response.hovered();
                         if hovered {
                             ui.painter().rect_stroke(
                                 card_rect,
@@ -4847,7 +5896,11 @@ impl NightfeedApp {
                             );
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        if clicked {
+                        if cb_clicked || (clicked && !self.selected_movies_bulk.is_empty()) {
+                            if !self.selected_movies_bulk.remove(&movie.tmdb_id) {
+                                self.selected_movies_bulk.insert(movie.tmdb_id);
+                            }
+                        } else if clicked {
                             self.selected_movie_id = Some(movie.tmdb_id);
                         }
                     }
@@ -4864,6 +5917,7 @@ impl NightfeedApp {
         };
         let mut remove_clicked = false;
         let mut refresh_clicked = false;
+        let mut trailer_clicked = false;
         let mut search_clicked = false;
         let mut best_clicked = false;
         let mut toggle_monitor = false;
@@ -4880,6 +5934,9 @@ impl NightfeedApp {
                 }
                 if soft_btn(ui, "Refresh metadata").clicked() {
                     refresh_clicked = true;
+                }
+                if soft_btn(ui, "Trailer").clicked() {
+                    trailer_clicked = true;
                 }
             });
         });
@@ -5072,6 +6129,14 @@ impl NightfeedApp {
             let ctx = ui.ctx().clone();
             self.open_movie_torrent_search(&ctx, movie.clone(), true);
         }
+        if trailer_clicked {
+            let ctx = ui.ctx().clone();
+            let imdb_str = movie
+                .imdb_id
+                .clone()
+                .or_else(|| (movie.tmdb_id > 0).then(|| imdb::number_to_imdb_id(movie.tmdb_id)));
+            self.open_trailer_for_imdb(&ctx, imdb_str, movie.title.clone());
+        }
         if search_clicked {
             let ctx = ui.ctx().clone();
             self.open_movie_torrent_search(&ctx, movie.clone(), false);
@@ -5144,9 +6209,94 @@ impl NightfeedApp {
                     let ctx = ui.ctx().clone();
                     self.start_auto_hunt(&ctx);
                 }
+                if soft_btn(
+                    ui,
+                    if self.manual_torrent_open {
+                        "Close Add torrent"
+                    } else {
+                        "+ Add torrent"
+                    },
+                )
+                .clicked()
+                {
+                    self.manual_torrent_open = !self.manual_torrent_open;
+                    self.manual_torrent_error = None;
+                }
             });
         });
         ui.add_space(12.0);
+
+        if self.manual_torrent_open {
+            card(ui, |ui| {
+                ui.label(text_semibold("Add manual magnet or .torrent file", 14.0));
+                ui.label(text_dim(
+                    "Auto-detects the TV episode or Movie title, adds it to your library if needed, and queues the download.",
+                    12.0,
+                ));
+                ui.add_space(8.0);
+                let mut add_magnet_clicked = false;
+                let mut pick_torrent_clicked = false;
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 280.0).max(180.0);
+                    let resp = ui.add(input_singleline(
+                        &mut self.manual_magnet_input,
+                        "magnet:?xt=urn:btih:…",
+                        w,
+                    ));
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        add_magnet_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.manual_torrent_busy && !self.manual_magnet_input.trim().is_empty(),
+                            egui::Button::new(
+                                RichText::new(if self.manual_torrent_busy {
+                                    "Resolving…"
+                                } else {
+                                    "Add magnet"
+                                })
+                                .family(font_semibold())
+                                .size(12.5)
+                                .color(GOLD_INK),
+                            )
+                            .fill(GOLD)
+                            .rounding(Rounding::same(6.0)),
+                        )
+                        .clicked()
+                    {
+                        add_magnet_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(!self.manual_torrent_busy, egui::Button::new("Add .torrent file…"))
+                        .clicked()
+                    {
+                        pick_torrent_clicked = true;
+                    }
+                });
+                if let Some(ref err) = self.manual_torrent_error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(err).size(12.0).color(WARN_RED));
+                }
+                if add_magnet_clicked {
+                    let ctx = ui.ctx().clone();
+                    let parsed = library_scan::parse_manual_magnet(&self.manual_magnet_input)
+                        .map_err(|e| e.to_string());
+                    self.start_manual_torrent_resolve(&ctx, parsed);
+                }
+                if pick_torrent_clicked {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Torrent file", &["torrent"])
+                        .pick_file()
+                    {
+                        let ctx = ui.ctx().clone();
+                        let parsed = library_scan::parse_manual_torrent_file(&path)
+                            .map_err(|e| e.to_string());
+                        self.start_manual_torrent_resolve(&ctx, parsed);
+                    }
+                }
+            });
+            ui.add_space(10.0);
+        }
 
         if vpn_st.kill_switch {
             let w = ui.available_width();
@@ -5812,6 +6962,20 @@ impl NightfeedApp {
                 if soft_btn(ui, "Server Settings").clicked() {
                     self.settings_section = SettingsSection::LiveTv;
                     self.tab = Tab::Settings;
+                }
+                if !st.ffmpeg_found {
+                    if self.ffmpeg_downloading {
+                        ui.label(text_dim(
+                            format!(
+                                "Downloading FFmpeg {}%…",
+                                self.ffmpeg_progress.unwrap_or(0)
+                            ),
+                            12.0,
+                        ));
+                    } else if soft_btn(ui, "Install FFmpeg").clicked() {
+                        let ctx = ui.ctx().clone();
+                        self.start_ffmpeg_download(&ctx);
+                    }
                 }
             });
         });
@@ -7690,6 +8854,12 @@ impl NightfeedApp {
                 .clicked()
                 {
                     let ctx = ui.ctx().clone();
+                    let startup = self.data.settings.launch_on_startup;
+                    let watchdog = self.data.settings.restart_on_crash;
+                    self.rt.spawn_blocking(move || {
+                        sys_win::sync_launch_on_startup(startup);
+                        sys_win::sync_crash_watchdog(watchdog);
+                    });
                     self.persist();
                     self.settings_dirty = false;
                     self.start_local_disk_scan(&ctx, false);
@@ -7955,6 +9125,10 @@ impl NightfeedApp {
                                                         self.settings_dirty = true;
                                                     }
                                                 }
+                                            }
+                                            ui.add_space(6.0);
+                                            if soft_btn(ui, "Scan folders & import…").clicked() {
+                                                self.open_folder_scan_modal(ScanScope::Both);
                                             }
                                         },
                                     );
@@ -9751,42 +10925,567 @@ impl NightfeedApp {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(text_bold("Activity Log", 26.0));
-                if let Some(ref p) = self.log_path {
-                    ui.label(text_mono(p.display().to_string(), 11.5, TEXT_MUTED));
-                }
+                let meta = match &self.log_path {
+                    Some(p) => {
+                        let sz = if self.log_size_bytes >= 1024 * 1024 {
+                            format!("{:.2} MB", self.log_size_bytes as f64 / (1024.0 * 1024.0))
+                        } else {
+                            format!("{:.1} KB", self.log_size_bytes as f64 / 1024.0)
+                        };
+                        format!("{}  ·  {}  ·  7-day retention", p.display(), sz)
+                    }
+                    None => "No log file yet · 7-day retention".into(),
+                };
+                ui.label(text_mono(meta, 11.5, TEXT_MUTED));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if soft_btn(ui, "Open folder").clicked() {
                     let _ = open::that(store::logs_dir());
                 }
+                if soft_btn(ui, "Copy").clicked() {
+                    ui.output_mut(|o| o.copied_text = self.log_text.clone());
+                    self.set_toast("Copied activity log to clipboard", false);
+                }
                 if soft_btn(ui, "Refresh").clicked() {
                     self.reload_logs_async(ui.ctx());
                 }
+                ui.checkbox(&mut self.log_live, "Live");
+                ui.checkbox(&mut self.log_newest_bottom, "Newest at bottom");
                 ui.add(input_singleline(
                     &mut self.log_filter,
                     "Filter log lines…",
-                    240.0,
+                    200.0,
                 ));
             });
         });
         ui.add_space(10.0);
         let q = self.log_filter.trim().to_ascii_lowercase();
-        let shown: String = if q.is_empty() {
-            self.log_text.clone()
+        let mut lines: Vec<&str> = if q.is_empty() {
+            self.log_text.lines().collect()
         } else {
             self.log_text
                 .lines()
                 .filter(|l| l.to_ascii_lowercase().contains(&q))
-                .collect::<Vec<_>>()
-                .join("\n")
+                .collect()
         };
-        ScrollArea::both().stick_to_bottom(true).show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut shown.as_str())
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(f32::INFINITY),
-            );
+        if !self.log_newest_bottom {
+            lines.reverse();
+        }
+        let shown = lines.join("\n");
+        ScrollArea::both()
+            .stick_to_bottom(self.log_newest_bottom)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut shown.as_str())
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY),
+                );
+            });
+    }
+
+    fn render_library_count(&mut self, ui: &mut Ui) {
+        let total_shows = self.data.shows.len();
+        let total_eps: usize = self.data.shows.iter().map(|s| s.total_episodes()).sum();
+        let dl_eps: usize = self.data.shows.iter().map(|s| s.downloaded_count()).sum();
+        let miss_eps: usize = self.data.shows.iter().map(|s| s.missing_count()).sum();
+        let total_movies = self.data.movies.len();
+        let dl_movies = self
+            .data
+            .movies
+            .iter()
+            .filter(|m| m.status == "downloaded")
+            .count();
+
+        ui.label(text_bold("Library Count", 26.0));
+        ui.label(text_dim(
+            "Live overview of your TV shows, episodes, and movie library progress",
+            13.0,
+        ));
+        ui.add_space(14.0);
+
+        ScrollArea::vertical().show(ui, |ui| {
+            let full_w = ui.available_width();
+            let half_w = ((full_w - 14.0) / 2.0).max(260.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.allocate_ui(Vec2::new(half_w, 0.0), |ui| {
+                    card(ui, |ui| {
+                        ui.label(text_semibold("TV Shows & Episodes", 15.0));
+                        ui.add_space(8.0);
+                        ui.label(text_bold(format!("{} shows", total_shows), 22.0));
+                        let ep_frac = if total_eps > 0 {
+                            dl_eps as f32 / total_eps as f32
+                        } else {
+                            0.0
+                        };
+                        ui.add_space(6.0);
+                        slim_progress(ui, ep_frac, ui.available_width());
+                        ui.add_space(6.0);
+                        ui.label(text_dim(
+                            format!(
+                                "{} / {} episodes downloaded ({:.1}%) · {} missing",
+                                dl_eps,
+                                total_eps,
+                                ep_frac * 100.0,
+                                miss_eps
+                            ),
+                            12.5,
+                        ));
+                    });
+                });
+                ui.allocate_ui(Vec2::new(half_w, 0.0), |ui| {
+                    card(ui, |ui| {
+                        ui.label(text_semibold("Movies", 15.0));
+                        ui.add_space(8.0);
+                        ui.label(text_bold(format!("{} movies", total_movies), 22.0));
+                        let mv_frac = if total_movies > 0 {
+                            dl_movies as f32 / total_movies as f32
+                        } else {
+                            0.0
+                        };
+                        ui.add_space(6.0);
+                        slim_progress(ui, mv_frac, ui.available_width());
+                        ui.add_space(6.0);
+                        ui.label(text_dim(
+                            format!(
+                                "{} / {} downloaded ({:.1}%) · {} missing",
+                                dl_movies,
+                                total_movies,
+                                mv_frac * 100.0,
+                                total_movies.saturating_sub(dl_movies)
+                            ),
+                            12.5,
+                        ));
+                    });
+                });
+            });
+
+            ui.add_space(14.0);
+            let mut by_status: HashMap<String, usize> = HashMap::new();
+            for s in &self.data.shows {
+                let st = if s.status.trim().is_empty() {
+                    "Unknown".to_string()
+                } else {
+                    s.status.clone()
+                };
+                *by_status.entry(st).or_default() += 1;
+            }
+            let mut st_rows: Vec<(String, usize)> = by_status.into_iter().collect();
+            st_rows.sort_by(|a, b| b.1.cmp(&a.1));
+            card(ui, |ui| {
+                ui.label(text_semibold("Show Status Breakdown", 15.0));
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (name, cnt) in st_rows {
+                        let kind = match name.to_ascii_lowercase().as_str() {
+                            "running" => "online",
+                            "ended" => "ignored",
+                            _ => "info",
+                        };
+                        badge(ui, &format!("{}: {}", name, cnt), kind);
+                    }
+                });
+            });
+
+            ui.add_space(14.0);
+            let mut top_missing: Vec<(i64, String, usize, usize, usize)> = self
+                .data
+                .shows
+                .iter()
+                .map(|s| {
+                    (
+                        s.tmdb_id,
+                        s.name.clone(),
+                        s.missing_count(),
+                        s.downloaded_count(),
+                        s.total_episodes(),
+                    )
+                })
+                .filter(|x| x.2 > 0)
+                .collect();
+            top_missing.sort_by(|a, b| b.2.cmp(&a.2));
+            top_missing.truncate(8);
+
+            let mut open_show: Option<i64> = None;
+            card(ui, |ui| {
+                ui.label(text_semibold("Top Shows With Missing Episodes", 15.0));
+                ui.add_space(8.0);
+                if top_missing.is_empty() {
+                    ui.label(text_dim("All tracked episodes are downloaded or ignored!", 13.0));
+                } else {
+                    for (id, name, miss, dl, tot) in top_missing {
+                        ui.horizontal(|ui| {
+                            ui.label(text_semibold(&name, 13.5));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if small_soft_btn(ui, "Open").clicked() {
+                                    open_show = Some(id);
+                                }
+                                badge(ui, &format!("{} missing", miss), "missing");
+                                ui.label(text_dim(format!("{}/{}", dl, tot), 12.0));
+                            });
+                        });
+                        divider(ui);
+                    }
+                }
+            });
+            if let Some(id) = open_show {
+                self.selected_show_id = Some(id);
+                self.selected_season = self
+                    .data
+                    .shows
+                    .iter()
+                    .find(|s| s.tmdb_id == id)
+                    .and_then(|s| s.seasons.last().map(|se| se.season_number));
+                self.tab = Tab::Library;
+            }
         });
+    }
+
+    fn render_plex_control(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(text_bold("Plex Media Server Control", 26.0));
+                ui.label(text_dim(
+                    "Monitor & control local Plex Media Server and active viewing sessions",
+                    13.0,
+                ));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if soft_btn(ui, if self.plex_loading { "Refreshing…" } else { "Refresh" }).clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.refresh_plex_status(&ctx);
+                }
+                if soft_btn(ui, "Open web").clicked() {
+                    let _ = open::that(&self.plex_status.web_url);
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        let st = self.plex_status.clone();
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(text_semibold("Server Status", 15.0));
+                ui.add_space(8.0);
+                if st.running {
+                    badge(ui, "Running", "online");
+                } else if st.found {
+                    badge(ui, "Stopped", "error");
+                } else {
+                    badge(ui, "Not installed", "ignored");
+                }
+                if let Some(ref v) = st.version {
+                    ui.label(text_mono(format!("v{}", v), 12.0, TEXT_SECONDARY));
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(text_dim(
+                    format!(
+                        "PID: {}  ·  Memory: {}  ·  Processes: {}",
+                        st.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into()),
+                        st.memory_mb
+                            .map(|m| format!("{:.1} MB", m))
+                            .unwrap_or_else(|| "—".into()),
+                        st.process_count
+                    ),
+                    12.5,
+                ));
+            });
+            if let Some(ref p) = st.exe_path {
+                ui.add_space(4.0);
+                ui.label(text_mono(p, 11.0, TEXT_MUTED));
+            }
+            if let Some(ref err) = st.error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).size(12.0).color(WARN_RED));
+            }
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                let ctx = ui.ctx().clone();
+                if primary_btn(ui, "Start").clicked() {
+                    self.run_plex_action(&ctx, "start");
+                }
+                if soft_btn(ui, "Stop").clicked() {
+                    self.run_plex_action(&ctx, "stop");
+                }
+                if soft_btn(ui, "Restart").clicked() {
+                    self.run_plex_action(&ctx, "restart");
+                }
+                if danger_btn(ui, "Kill").clicked() {
+                    self.run_plex_action(&ctx, "kill");
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            ui.label(text_semibold(
+                format!("Active Watching Sessions ({})", st.sessions.len()),
+                15.0,
+            ));
+            ui.add_space(8.0);
+            if st.sessions.is_empty() {
+                ui.label(text_dim(
+                    if self.plex_token_input.trim().is_empty() {
+                        "Add your Plex token below to view active watching sessions."
+                    } else {
+                        "Nobody is currently streaming from Plex."
+                    },
+                    12.5,
+                ));
+            } else {
+                for sess in &st.sessions {
+                    ui.horizontal(|ui| {
+                        badge(ui, &sess.state, "online");
+                        ui.label(text_semibold(&sess.user, 13.0));
+                        ui.label(text_dim(&sess.title, 13.0));
+                        if !sess.player.is_empty() {
+                            ui.label(text_muted(format!("({})", sess.player), 11.5));
+                        }
+                    });
+                    divider(ui);
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            ui.label(text_semibold("Plex Token (shared with Electron addon)", 14.5));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 180.0).max(180.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.plex_token_input)
+                        .password(true)
+                        .hint_text("X-Plex-Token")
+                        .desired_width(w),
+                );
+                if primary_btn(ui, "Save token").clicked() {
+                    let _ = addons::set_addon_setting(
+                        "nightfeed.plex-control",
+                        "plexToken",
+                        self.plex_token_input.trim(),
+                    );
+                    self.set_toast("Saved Plex token", false);
+                    let ctx = ui.ctx().clone();
+                    self.refresh_plex_status(&ctx);
+                }
+                if !self.plex_token_input.is_empty() && ghost_btn(ui, "Remove").clicked() {
+                    self.plex_token_input.clear();
+                    let _ = addons::set_addon_setting("nightfeed.plex-control", "plexToken", "");
+                    self.set_toast("Removed Plex token", false);
+                }
+            });
+        });
+    }
+
+    fn render_folder_scan_modal(&mut self, ctx: &egui::Context) {
+        if !self.scan_modal_open {
+            return;
+        }
+        let mut open = self.scan_modal_open;
+        let mut trigger_scan = false;
+        let mut trigger_import = false;
+        egui::Window::new("Scan Folders & Mass Import")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(760.0)
+            .default_height(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(text_dim(
+                    "Read-only scan across all configured TV & Movie roots. Imported TV shows automatically mark missing historical episodes as Ignored.",
+                    12.5,
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(text_semibold("Scope:", 12.5));
+                    ui.radio_value(&mut self.scan_scope, ScanScope::Tv, "TV roots");
+                    ui.radio_value(&mut self.scan_scope, ScanScope::Movies, "Movie roots");
+                    ui.radio_value(&mut self.scan_scope, ScanScope::Both, "Both TV & Movies");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !self.scan_running && !self.scan_importing,
+                                egui::Button::new(
+                                    RichText::new(if self.scan_running {
+                                        "Scanning…"
+                                    } else {
+                                        "Scan now"
+                                    })
+                                    .family(font_semibold())
+                                    .color(GOLD_INK),
+                                )
+                                .fill(GOLD)
+                                .rounding(Rounding::same(6.0)),
+                            )
+                            .clicked()
+                        {
+                            trigger_scan = true;
+                        }
+                    });
+                });
+                if !self.scan_progress_msg.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(&self.scan_progress_msg).size(12.0).color(GOLD));
+                }
+                ui.add_space(8.0);
+                divider(ui);
+                ui.add_space(8.0);
+
+                if let Some(ref outcome) = self.scan_import_result {
+                    let added = outcome.added_shows.len() + outcome.added_movies.len();
+                    ui.label(text_bold(
+                        format!(
+                            "Import finished: {} added · {} skipped · {} failed",
+                            added, outcome.skipped, outcome.failed
+                        ),
+                        15.0,
+                    ));
+                    ui.add_space(6.0);
+                    ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                        for s in &outcome.added_shows {
+                            ui.label(text_dim(format!("TV: {}", s.name), 12.5));
+                        }
+                        for m in &outcome.added_movies {
+                            ui.label(text_dim(format!("Movie: {}", m.title), 12.5));
+                        }
+                        for err in &outcome.errors {
+                            ui.label(RichText::new(err).size(12.0).color(WARN_RED));
+                        }
+                    });
+                } else if let Some(ref mut preview) = self.scan_preview {
+                    let sel_cnt = preview
+                        .candidates
+                        .iter()
+                        .filter(|c| c.selected && c.match_id.is_some())
+                        .count();
+                    let addable_cnt = preview
+                        .candidates
+                        .iter()
+                        .filter(|c| {
+                            matches!(c.status, ScanMatchStatus::WillAdd | ScanMatchStatus::Ambiguous)
+                        })
+                        .count();
+                    ui.horizontal(|ui| {
+                        ui.label(text_dim(
+                            format!(
+                                "{} folder(s) scanned · {} matched · {} selected",
+                                preview.candidates.len(),
+                                addable_cnt,
+                                sel_cnt
+                            ),
+                            12.5,
+                        ));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    sel_cnt > 0 && !self.scan_importing,
+                                    egui::Button::new(
+                                        RichText::new(format!("Import selected ({})", sel_cnt))
+                                            .family(font_semibold())
+                                            .color(GOLD_INK),
+                                    )
+                                    .fill(GOLD)
+                                    .rounding(Rounding::same(6.0)),
+                                )
+                                .clicked()
+                            {
+                                trigger_import = true;
+                            }
+                            if small_ghost_btn(ui, "Clear").clicked() {
+                                for c in &mut preview.candidates {
+                                    c.selected = false;
+                                }
+                            }
+                            if small_soft_btn(ui, "Select all matched").clicked() {
+                                for c in &mut preview.candidates {
+                                    c.selected = c.match_id.is_some()
+                                        && matches!(
+                                            c.status,
+                                            ScanMatchStatus::WillAdd | ScanMatchStatus::Ambiguous
+                                        );
+                                }
+                            }
+                        });
+                    });
+                    for err in &preview.errors {
+                        ui.label(RichText::new(err).size(11.5).color(WARN_RED));
+                    }
+                    ui.add_space(6.0);
+                    ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for cand in &mut preview.candidates {
+                            ui.horizontal(|ui| {
+                                let can_pick = cand.match_id.is_some()
+                                    && cand.status != ScanMatchStatus::AlreadyInLibrary;
+                                ui.add_enabled(can_pick, egui::Checkbox::without_text(&mut cand.selected));
+                                badge(
+                                    ui,
+                                    if cand.is_movie { "Movie" } else { "TV" },
+                                    if cand.is_movie { "info" } else { "gold" },
+                                );
+                                ui.vertical(|ui| {
+                                    ui.label(text_semibold(&cand.folder_name, 12.5));
+                                    ui.label(text_mono(&cand.folder_path, 10.5, TEXT_MUTED));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let (st_lbl, st_kind) = match cand.status {
+                                        ScanMatchStatus::WillAdd => ("Will add", "online"),
+                                        ScanMatchStatus::AlreadyInLibrary => ("In library", "ignored"),
+                                        ScanMatchStatus::Ambiguous => ("Confirm", "gold"),
+                                        ScanMatchStatus::NoMatch => ("No match", "error"),
+                                    };
+                                    badge(ui, st_lbl, st_kind);
+                                    if !cand.alternatives.is_empty() {
+                                        let mut cur_id = cand.match_id.unwrap_or(0);
+                                        let cur_lbl = cand
+                                            .match_name
+                                            .clone()
+                                            .unwrap_or_else(|| "Select…".into());
+                                        egui::ComboBox::from_id_salt(&cand.id)
+                                            .width(190.0)
+                                            .selected_text(cur_lbl)
+                                            .show_ui(ui, |ui| {
+                                                for alt in &cand.alternatives {
+                                                    let lbl = match alt.year {
+                                                        Some(y) => format!("{} ({})", alt.name, y),
+                                                        None => alt.name.clone(),
+                                                    };
+                                                    if ui
+                                                        .selectable_value(&mut cur_id, alt.id, lbl)
+                                                        .clicked()
+                                                    {
+                                                        cand.match_id = Some(alt.id);
+                                                        cand.match_name = Some(alt.name.clone());
+                                                        cand.match_year = alt.year;
+                                                    }
+                                                }
+                                            });
+                                    } else if let Some(ref mn) = cand.match_name {
+                                        ui.label(text_dim(mn, 12.0));
+                                    }
+                                });
+                            });
+                            divider(ui);
+                        }
+                    });
+                } else {
+                    ui.label(text_dim(
+                        "Click \"Scan now\" to discover untracked shows & movies in your configured library folders.",
+                        13.0,
+                    ));
+                }
+            });
+        self.scan_modal_open = open;
+        if trigger_scan {
+            self.start_folder_scan(ctx);
+        }
+        if trigger_import {
+            self.start_folder_scan_import(ctx);
+        }
     }
 }
 
@@ -9830,6 +11529,8 @@ impl eframe::App for NightfeedApp {
                     Tab::Downloads => self.render_downloads(ui),
                     Tab::Requests => self.render_requests(ui),
                     Tab::Addons => self.render_addons(ui),
+                    Tab::LibraryCount => self.render_library_count(ui),
+                    Tab::Plex => self.render_plex_control(ui),
                     Tab::LiveTv => self.render_live_tv(ui),
                     Tab::Settings => self.render_settings(ui),
                     Tab::Logs => self.render_logs(ui),
@@ -9841,6 +11542,7 @@ impl eframe::App for NightfeedApp {
 
         // Floating modal overlays render cleanly above every screen
         self.render_add_show_modal(ctx);
+        self.render_folder_scan_modal(ctx);
         self.render_torrent_search_modal(ctx);
         self.render_epg_picker_modal(ctx);
     }

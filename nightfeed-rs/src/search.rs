@@ -873,6 +873,118 @@ async fn search_jackett(
     Ok(out)
 }
 
+async fn search_html_magnets(
+    client: reqwest::Client,
+    url: String,
+    source: &'static str,
+) -> Result<Vec<SearchResult>> {
+    let html = client
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    static RE_MAG: OnceLock<Regex> = OnceLock::new();
+    static RE_DN: OnceLock<Regex> = OnceLock::new();
+    static RE_SIZE: OnceLock<Regex> = OnceLock::new();
+    static RE_NUM: OnceLock<Regex> = OnceLock::new();
+
+    let re_mag = RE_MAG.get_or_init(|| Regex::new(r#"(?i)magnet:\?[^"'\s<>]+"#).unwrap());
+    let re_dn = RE_DN.get_or_init(|| Regex::new(r"(?i)[?&]dn=([^&]+)").unwrap());
+    let re_size = RE_SIZE
+        .get_or_init(|| Regex::new(r"(?i)(\d+(?:\.\d+)?\s*(?:GiB|MiB|GB|MB))").unwrap());
+    let re_num = RE_NUM.get_or_init(|| Regex::new(r"<td[^>]*>\s*(\d{1,6})\s*</td>").unwrap());
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for m in re_mag.find_iter(&html) {
+        let mag = m.as_str().replace("&amp;", "&");
+        let hash = extract_info_hash(&mag);
+        if hash.is_empty() || !seen.insert(hash.clone()) {
+            continue;
+        }
+        let title = re_dn
+            .captures(&mag)
+            .and_then(|c| urlencoding::decode(&c[1]).ok().map(|s| s.into_owned()))
+            .map(|s| s.replace('+', " "))
+            .unwrap_or_default();
+        if title.trim().is_empty() {
+            continue;
+        }
+        // Inspect nearby HTML snippet (~400 bytes around magnet link) for size & seeders
+        let start = m.start().saturating_sub(250);
+        let end = (m.end() + 450).min(html.len());
+        let mut s_idx = start;
+        while s_idx > 0 && !html.is_char_boundary(s_idx) {
+            s_idx -= 1;
+        }
+        let mut e_idx = end;
+        while e_idx < html.len() && !html.is_char_boundary(e_idx) {
+            e_idx += 1;
+        }
+        let ctx = &html[s_idx..e_idx];
+        let size = re_size
+            .captures(ctx)
+            .map(|c| parse_size_to_bytes(&c[1]))
+            .unwrap_or(0);
+        let seeders = re_num
+            .captures(ctx)
+            .and_then(|c| c[1].parse::<u64>().ok())
+            .unwrap_or(1);
+        out.push(SearchResult {
+            title: title.trim().to_string(),
+            magnet: mag,
+            size,
+            seeders,
+            leechers: 0,
+            source: source.into(),
+            resolution: detect_resolution(&title),
+            info_hash: hash,
+        });
+    }
+    Ok(out)
+}
+
+async fn search_subsplease(client: reqwest::Client, query: String) -> Result<Vec<SearchResult>> {
+    let url = format!(
+        "https://subsplease.org/api/?f=search&tz=UTC&s={}",
+        urlencoding::encode(&query)
+    );
+    let data: Value = client.get(&url).send().await?.error_for_status()?.json().await?;
+    let mut out = Vec::new();
+    if let Some(obj) = data.as_object() {
+        for (title, entry) in obj {
+            if let Some(dls) = entry.get("downloads").and_then(|v| v.as_array()) {
+                for d in dls {
+                    let mag = d.get("magnet").and_then(|v| v.as_str()).unwrap_or("");
+                    let res = d.get("res").and_then(|v| v.as_str()).unwrap_or("");
+                    let hash = extract_info_hash(mag);
+                    if hash.is_empty() {
+                        continue;
+                    }
+                    let full_title = if res.is_empty() {
+                        title.clone()
+                    } else {
+                        format!("{} [{}p]", title, res)
+                    };
+                    out.push(SearchResult {
+                        title: full_title.clone(),
+                        magnet: mag.to_string(),
+                        size: 0,
+                        seeders: 25,
+                        leechers: 0,
+                        source: "subsplease".into(),
+                        resolution: detect_resolution(&full_title),
+                        info_hash: hash,
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 async fn run_parallel_indexers(
     settings: &AppSettings,
     query: &str,
@@ -884,6 +996,7 @@ async fn run_parallel_indexers(
     };
     let src = &settings.torrent_sources;
     let mut set: JoinSet<Result<Vec<SearchResult>>> = JoinSet::new();
+    let enc = urlencoding::encode(query).into_owned();
 
     if src.apibay || src.tpbmirror {
         set.spawn(search_apibay(client.clone(), query.to_string()));
@@ -903,27 +1016,69 @@ async fn run_parallel_indexers(
     if src.solidtorrents {
         set.spawn(search_solidtorrents(client.clone(), query.to_string()));
     }
+    if src.yourbittorrent {
+        let u = format!("https://yourbittorrent.com/?q={}", enc);
+        set.spawn(search_html_magnets(client.clone(), u, "yourbittorrent"));
+    }
+    if src.torrentfunk {
+        let u = format!("https://www.torrentfunk.com/all/torrents/{}.html", enc);
+        set.spawn(search_html_magnets(client.clone(), u, "torrentfunk"));
+    }
+    if src.torrentz {
+        let u = format!("https://torrentz2.nz/search?q={}", enc);
+        set.spawn(search_html_magnets(client.clone(), u, "torrentz"));
+    }
+    if src.therarbg {
+        let u = format!("https://therarbg.to/get-posts/keywords:{}/", enc);
+        set.spawn(search_html_magnets(client.clone(), u, "therarbg"));
+    }
+    if src.torrentdownloads {
+        let u = format!("https://www.torrentdownloads.pro/rss.xml?type=search&search={}", enc);
+        set.spawn(search_nyaa_rss(client.clone(), u, "torrentdownloads"));
+    }
+    if src.torrentdownload {
+        let u = format!("https://www.torrentdownload.info/feed?q={}", enc);
+        set.spawn(search_nyaa_rss(client.clone(), u, "torrentdownload"));
+    }
+    if src.limetorrents {
+        let u = format!("https://www.limetorrents.lol/searchrss/{}/", enc);
+        set.spawn(search_nyaa_rss(client.clone(), u, "limetorrents"));
+    }
+    // Anime indexers
     if src.nyaa {
-        let u = format!("https://nyaa.si/?page=rss&q={}&c=1_0&f=0", urlencoding::encode(query));
+        let u = format!("https://nyaa.si/?page=rss&q={}&c=1_0&f=0", enc);
         set.spawn(search_nyaa_rss(client.clone(), u, "nyaa"));
     }
     if src.sukebei {
-        let u = format!(
-            "https://sukebei.nyaa.si/?page=rss&q={}&c=0_0&f=0",
-            urlencoding::encode(query)
-        );
+        let u = format!("https://sukebei.nyaa.si/?page=rss&q={}&c=0_0&f=0", enc);
         set.spawn(search_nyaa_rss(client.clone(), u, "sukebei"));
     }
     if src.animetosho {
-        let u = format!("https://feed.animetosho.org/rss2?q={}", urlencoding::encode(query));
+        let u = format!("https://feed.animetosho.org/rss2?q={}", enc);
         set.spawn(search_nyaa_rss(client.clone(), u, "animetosho"));
     }
-    if src.limetorrents {
-        let u = format!(
-            "https://www.limetorrents.lol/searchrss/{}/",
-            urlencoding::encode(query)
-        );
-        set.spawn(search_nyaa_rss(client.clone(), u, "limetorrents"));
+    if src.tokyotosho {
+        let u = format!("https://www.tokyotosho.info/rss.php?terms={}", enc);
+        set.spawn(search_nyaa_rss(client.clone(), u, "tokyotosho"));
+    }
+    if src.bangumi {
+        let u = format!("https://bangumi.moe/rss/search/{}", enc);
+        set.spawn(search_nyaa_rss(client.clone(), u, "bangumi"));
+    }
+    if src.mikan {
+        let u = format!("https://mikanani.me/RSS/Search?searchstr={}", enc);
+        set.spawn(search_nyaa_rss(client.clone(), u, "mikan"));
+    }
+    if src.dmhy {
+        let u = format!("https://share.dmhy.org/topics/rss/rss.xml?keyword={}", enc);
+        set.spawn(search_nyaa_rss(client.clone(), u, "dmhy"));
+    }
+    if src.acgnx {
+        let u = format!("https://share.acgnx.se/rss.xml?keyword={}", enc);
+        set.spawn(search_nyaa_rss(client.clone(), u, "acgnx"));
+    }
+    if src.subsplease {
+        set.spawn(search_subsplease(client.clone(), query.to_string()));
     }
     if src.jackett && !settings.jackett_api_key.trim().is_empty() {
         set.spawn(search_jackett(
@@ -1003,13 +1158,29 @@ pub async fn search_movie_torrents(
         Some(y) => format!("{} {}", title, y),
         None => title.to_string(),
     };
-    let raw = run_parallel_indexers(settings, &query, true, imdb_id).await;
+    let (raw, akas) = tokio::join!(
+        run_parallel_indexers(settings, &query, true, imdb_id),
+        async {
+            if let Some(id) = imdb_id {
+                crate::imdb::fetch_movie_akas(id).await
+            } else {
+                Vec::new()
+            }
+        }
+    );
+    let mut known_titles: Vec<String> = vec![title.to_string()];
+    for aka in akas {
+        if !known_titles.iter().any(|k| k.eq_ignore_ascii_case(&aka)) {
+            known_titles.push(aka);
+        }
+    }
     let mut filtered: Vec<SearchResult> = raw
         .into_iter()
         .filter(|r| {
             !torrent_title_blocked(&r.title, &settings.torrent_block_movies)
-                && title_matches_show(&r.title, title)
-                && title_matches_movie_year(&r.title, year, title)
+                && known_titles.iter().any(|t| {
+                    title_matches_show(&r.title, t) && title_matches_movie_year(&r.title, year, t)
+                })
         })
         .collect();
     filtered.sort_by(|a, b| {

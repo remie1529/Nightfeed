@@ -175,6 +175,7 @@ pub async fn fetch_show_with_episodes(maze_id: i64) -> Result<Show> {
         first_air_date: data.premiered,
         status: data.status.unwrap_or_default(),
         preferred_resolution: None,
+        minimum_resolution: None,
         min_size_mb_720p: None,
         min_size_mb_1080p: None,
         min_size_mb_2160p: None,

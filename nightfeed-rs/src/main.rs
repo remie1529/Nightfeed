@@ -5,12 +5,15 @@ mod app;
 mod ftp;
 mod hunt;
 mod imdb;
+mod library_scan;
 mod live_tv;
 mod mcp;
 mod nfo;
+mod plex_control;
 mod poster_cache;
 mod search;
 mod store;
+mod sys_win;
 mod telegram;
 mod theme;
 mod torrent_engine;
@@ -45,6 +48,20 @@ fn build_named_runtime(name: &'static str, workers: usize) -> tokio::runtime::Ru
 }
 
 fn main() -> eframe::Result<()> {
+    // Handle crash-watchdog invocation from Windows Task Scheduler immediately without opening a window
+    if std::env::args().any(|a| a == "--crash-watchdog") {
+        sys_win::run_crash_watchdog_check();
+        return Ok(());
+    }
+
+    // Prevent launching duplicate instances (matches Electron's requestSingleInstanceLock)
+    let _instance_guard = match sys_win::SingleInstanceGuard::acquire() {
+        Some(g) => g,
+        None => return Ok(()),
+    };
+    sys_win::write_session_lock();
+    store::prune_old_logs();
+
     // Isolate heavy subsystems onto dedicated OS thread pools (matching Electron's split processes):
     // 1. `nf-torrent`  — librqbit peer I/O, DHT/trackers, piece hashing, cross-drive file moves
     // 2. `nf-services` — Live TV HDHomeRun/FFmpeg, OpenVPN manager, Telegram, Web Portal, MCP
@@ -81,9 +98,10 @@ fn main() -> eframe::Result<()> {
         }),
     );
 
-    // Keep runtimes alive until the UI exits cleanly.
+    // Keep runtimes alive until the UI exits cleanly, then remove crash-watchdog lock.
     drop(media_rt);
     drop(services_rt);
     drop(torrent_rt);
+    sys_win::clear_session_lock();
     res
 }

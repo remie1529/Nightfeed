@@ -230,3 +230,151 @@ pub async fn fetch_movie_detail(movie_id: i64, fallback_title: Option<&str>, fal
         extra: Default::default(),
     })
 }
+
+/// Fetch direct MP4 trailer playback URL from IMDb GraphQL (preferring 1080p -> 720p -> 480p -> SD),
+/// falling back to the IMDb title page if no direct stream is published.
+pub async fn fetch_trailer_url(imdb_id: &str) -> Result<String> {
+    let id = imdb_id.trim();
+    if id.is_empty() {
+        return Err(anyhow!("No IMDb ID available for trailer lookup"));
+    }
+    let fallback = format!("https://www.imdb.com/title/{}/", id);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .user_agent(UA)
+        .build()?;
+    let gql = json!({
+        "query": "query TitleTrailer($id: ID!) { title(id: $id) { primaryVideos(first: 5) { edges { node { playbackURLs { url videoDefinition videoMimeType } } } } } }",
+        "variables": { "id": id }
+    });
+    if let Ok(resp) = client
+        .post("https://caching.graphql.imdb.com/")
+        .header("content-type", "application/json")
+        .json(&gql)
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<Value>().await {
+                if let Some(edges) = val
+                    .pointer("/data/title/primaryVideos/edges")
+                    .and_then(|v| v.as_array())
+                {
+                    let mut best: Option<(u8, String)> = None;
+                    for edge in edges {
+                        if let Some(urls) = edge
+                            .pointer("/node/playbackURLs")
+                            .and_then(|v| v.as_array())
+                        {
+                            for u in urls {
+                                let mime = u
+                                    .get("videoMimeType")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                if !mime.is_empty() && !mime.eq_ignore_ascii_case("MP4") {
+                                    continue;
+                                }
+                                let Some(url) = u.get("url").and_then(|v| v.as_str()) else {
+                                    continue;
+                                };
+                                if !url.starts_with("http") {
+                                    continue;
+                                }
+                                let def = u
+                                    .get("videoDefinition")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let rank = match def {
+                                    "DEF_1080p" => 4,
+                                    "DEF_720p" => 3,
+                                    "DEF_480p" => 2,
+                                    "DEF_SD" => 1,
+                                    _ => 1,
+                                };
+                                if best.as_ref().map(|b| rank > b.0).unwrap_or(true) {
+                                    best = Some((rank, url.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, url)) = best {
+                        return Ok(url);
+                    }
+                }
+            }
+        }
+    }
+    Ok(fallback)
+}
+
+/// Fetch alternate/international movie titles (AKAs) from IMDb GraphQL with a 6-hour in-memory cache.
+pub async fn fetch_movie_akas(imdb_id: &str) -> Vec<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<String>)>>> = OnceLock::new();
+    let id = imdb_id.trim();
+    if id.is_empty() {
+        return Vec::new();
+    }
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some((at, list)) = g.get(id) {
+            if at.elapsed() < Duration::from_secs(6 * 3600) {
+                return list.clone();
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .user_agent(UA)
+        .build()
+    {
+        let gql = json!({
+            "query": "query TitleAkas($id: ID!) { title(id: $id) { originalTitleText { text } akas(first: 25) { edges { node { text } } } } }",
+            "variables": { "id": id }
+        });
+        if let Ok(resp) = client
+            .post("https://caching.graphql.imdb.com/")
+            .header("content-type", "application/json")
+            .json(&gql)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(orig) = val
+                        .pointer("/data/title/originalTitleText/text")
+                        .and_then(|v| v.as_str())
+                    {
+                        let t = orig.trim();
+                        if !t.is_empty() {
+                            out.push(t.to_string());
+                        }
+                    }
+                    if let Some(edges) = val
+                        .pointer("/data/title/akas/edges")
+                        .and_then(|v| v.as_array())
+                    {
+                        for e in edges {
+                            if let Some(txt) = e.pointer("/node/text").and_then(|v| v.as_str()) {
+                                let t = txt.trim();
+                                if !t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                                    out.push(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut g) = cache.lock() {
+        g.insert(id.to_string(), (Instant::now(), out.clone()));
+    }
+    out
+}

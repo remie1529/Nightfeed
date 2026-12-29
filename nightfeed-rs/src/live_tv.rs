@@ -1180,6 +1180,117 @@ fn xmltv_disk_path() -> PathBuf {
     app_data_dir().join("live-tv-xmltv.xml.gz")
 }
 
+/// Returns age in seconds of the cached XMLTV file on disk, or `None` if not cached yet.
+pub fn xmltv_cache_age_secs() -> Option<u64> {
+    let meta = std::fs::metadata(xmltv_disk_path()).ok()?;
+    let mtime = meta.modified().ok()?;
+    std::time::SystemTime::now()
+        .duration_since(mtime)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// Download official `gyan.dev` Windows FFmpeg essentials zip and extract `ffmpeg.exe` + `ffprobe.exe`
+/// into `%APPDATA%\Nightfeed\ffmpeg\` (matches Electron's bundled FFmpeg installer).
+pub async fn download_and_install_ffmpeg(
+    on_progress: impl Fn(u8) + Send + 'static,
+) -> Result<PathBuf> {
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    const FFMPEG_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+    let dir = app_data_dir().join("ffmpeg");
+    std::fs::create_dir_all(&dir)?;
+    let zip_path = dir.join("ffmpeg-essentials.zip");
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .user_agent("Nightfeed/3.0")
+        .build()?;
+    let resp = client
+        .get(FFMPEG_URL)
+        .send()
+        .await
+        .context("Failed to connect to gyan.dev")?
+        .error_for_status()
+        .context("gyan.dev returned an HTTP error")?;
+
+    let total = resp.content_length().unwrap_or(0);
+    let mut stream = resp.bytes_stream();
+    let mut file = tokio::fs::File::create(&zip_path).await?;
+    let mut downloaded: u64 = 0;
+    let mut last_pct: u8 = 0;
+    while let Some(chunk) = stream.next().await {
+        let b = chunk?;
+        file.write_all(&b).await?;
+        downloaded = downloaded.saturating_add(b.len() as u64);
+        if total > 0 {
+            let pct = ((downloaded.saturating_mul(95)) / total).min(95) as u8;
+            if pct != last_pct {
+                last_pct = pct;
+                on_progress(pct);
+            }
+        }
+    }
+    file.flush().await?;
+    drop(file);
+
+    on_progress(96);
+    let zip_c = zip_path.clone();
+    let dir_c = dir.clone();
+    let installed = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        #[cfg(windows)]
+        {
+            let script = r#"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$z = [System.IO.Compression.ZipFile]::OpenRead($env:NF_ZIP)
+try {
+  foreach ($e in $z.Entries) {
+    $name = [System.IO.Path]::GetFileName($e.FullName)
+    if ($name -eq 'ffmpeg.exe' -or $name -eq 'ffprobe.exe') {
+      $dest = Join-Path $env:NF_DEST $name
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)
+    }
+  }
+} finally {
+  $z.Dispose()
+}
+"#;
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .env("NF_ZIP", &zip_c)
+                .env("NF_DEST", &dir_c)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .context("Failed launching PowerShell zip extractor")?;
+            let _ = std::fs::remove_file(&zip_c);
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(anyhow!("FFmpeg extraction failed: {}", stderr.trim()));
+            }
+            let ff = dir_c.join("ffmpeg.exe");
+            if !ff.is_file() {
+                return Err(anyhow!("ffmpeg.exe not found inside downloaded archive"));
+            }
+            Ok(ff)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_file(&zip_c);
+            Err(anyhow!("Auto-install is Windows-only; install ffmpeg via your package manager"))
+        }
+    })
+    .await
+    .map_err(|e| anyhow!("{}", e))??;
+
+    on_progress(100);
+    append_log(
+        "livetv",
+        &format!("Installed FFmpeg to {}", installed.display()),
+    );
+    Ok(installed)
+}
+
 fn load_xmltv_from_disk() -> Option<String> {
     let p = xmltv_disk_path();
     let bytes = std::fs::read(&p).ok()?;

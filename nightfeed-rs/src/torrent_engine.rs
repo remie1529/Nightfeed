@@ -53,6 +53,10 @@ pub struct StartDownloadRequest {
     pub tried_hashes: Vec<String>,
     /// Optional existing staging folder to reuse when resuming a persisted download after restart.
     pub resume_work_dir: Option<PathBuf>,
+    /// Optional raw `.torrent` bytes when added from a local `.torrent` file.
+    pub torrent_bytes: Option<Vec<u8>>,
+    /// Optional path to delete after completion when added from a local `.torrent` file.
+    pub source_torrent_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +90,7 @@ struct ActiveJob {
     candidates: Vec<TorrentCandidate>,
     work_dir: PathBuf,
     selected_file_rel: Option<String>,
+    source_torrent_file: Option<PathBuf>,
     last_progress_bytes: u64,
     last_progress_at: Instant,
 }
@@ -689,6 +694,7 @@ impl TorrentEngine {
                     candidates: req.candidates.clone(),
                     work_dir: work_dir.clone(),
                     selected_file_rel: None,
+                    source_torrent_file: req.source_torrent_file.clone(),
                     last_progress_bytes: 0,
                     last_progress_at: Instant::now(),
                 },
@@ -729,9 +735,13 @@ impl TorrentEngine {
                 list_only: true,
                 ..Default::default()
             };
+            let list_input = match req.torrent_bytes {
+                Some(ref bytes) => AddTorrent::from_bytes(bytes.clone()),
+                None => AddTorrent::from_url(&req.magnet),
+            };
             let meta_res = tokio::time::timeout(
                 Duration::from_secs(90),
-                sess.add_torrent(AddTorrent::from_url(&req.magnet), Some(list_opts)),
+                sess.add_torrent(list_input, Some(list_opts)),
             )
             .await;
 
@@ -824,7 +834,11 @@ impl TorrentEngine {
                 ..Default::default()
             };
 
-            match sess.add_torrent(AddTorrent::from_url(&req.magnet), Some(add_opts)).await {
+            let add_input = match req.torrent_bytes {
+                Some(ref bytes) => AddTorrent::from_bytes(bytes.clone()),
+                None => AddTorrent::from_url(&req.magnet),
+            };
+            match sess.add_torrent(add_input, Some(add_opts)).await {
                 Ok(AddTorrentResponse::Added(rq_id, handle))
                 | Ok(AddTorrentResponse::AlreadyManaged(rq_id, handle)) => {
                     {
@@ -1007,6 +1021,9 @@ impl TorrentEngine {
                                     .await;
                             }
                             let _ = fs::remove_dir_all(&job.work_dir);
+                            if let Some(ref src_tor) = job.source_torrent_file {
+                                let _ = fs::remove_file(src_tor);
+                            }
                             let mut tried = job.item.tried_info_hashes.clone();
                             if !job.item.info_hash.is_empty() && !tried.contains(&job.item.info_hash)
                             {
@@ -1071,6 +1088,9 @@ impl TorrentEngine {
                                 .or_else(|| find_largest_video_in(&job.work_dir));
                             let Some(src_path) = src else {
                                 let _ = fs::remove_dir_all(&job.work_dir);
+                            if let Some(ref src_tor) = job.source_torrent_file {
+                                let _ = fs::remove_file(src_tor);
+                            }
                                 return FinalizeOutcome::Failed;
                             };
 
@@ -1088,6 +1108,9 @@ impl TorrentEngine {
                                         &format!("Post-download reject: {} ({})", job.item.name, reason),
                                     );
                                     let _ = fs::remove_dir_all(&job.work_dir);
+                            if let Some(ref src_tor) = job.source_torrent_file {
+                                let _ = fs::remove_file(src_tor);
+                            }
                                     let mut tried = job.item.tried_info_hashes.clone();
                                     if !job.item.info_hash.is_empty()
                                         && !tried.contains(&job.item.info_hash)
@@ -1115,6 +1138,9 @@ impl TorrentEngine {
                                         &format!("Post-download reject: {} ({})", job.item.name, reason),
                                     );
                                     let _ = fs::remove_dir_all(&job.work_dir);
+                            if let Some(ref src_tor) = job.source_torrent_file {
+                                let _ = fs::remove_file(src_tor);
+                            }
                                     let mut tried = job.item.tried_info_hashes.clone();
                                     if !job.item.info_hash.is_empty()
                                         && !tried.contains(&job.item.info_hash)
@@ -1142,6 +1168,9 @@ impl TorrentEngine {
                                 return FinalizeOutcome::Failed;
                             }
                             let _ = fs::remove_dir_all(&job.work_dir);
+                            if let Some(ref src_tor) = job.source_torrent_file {
+                                let _ = fs::remove_file(src_tor);
+                            }
 
                             // Write Kodi / Plex compatible .nfo sidecars beside the placed video
                             let nfos = match &job.target {

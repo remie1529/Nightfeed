@@ -219,6 +219,98 @@ pub async fn send_test(settings: &AppSettings) -> Result<()> {
     send_message(&client, token, target, "Nightfeed (Rust): test message OK.", None).await
 }
 
+/// Send the daily 24-hour download digest once per local calendar day at/after
+/// `settings.telegram_daily_briefing_hour` (matches Electron's `maybeSendDailyBriefing`).
+pub async fn maybe_send_daily_briefing(
+    settings: &AppSettings,
+    history: &[serde_json::Value],
+) -> bool {
+    use chrono::{DateTime, Local, Timelike};
+    if !settings.telegram_enabled || !settings.telegram_daily_briefing {
+        return false;
+    }
+    let token = settings.telegram_bot_token.trim();
+    if token.is_empty() {
+        return false;
+    }
+    let (admins, _) = resolve_telegram_chat_lists(settings);
+    if admins.is_empty() {
+        return false;
+    }
+    let now_local = Local::now();
+    if (now_local.hour() as u8) < settings.telegram_daily_briefing_hour {
+        return false;
+    }
+    let today = now_local.format("%Y-%m-%d").to_string();
+    let marker_path = crate::store::app_data_dir().join("telegram-briefing-date.txt");
+    if let Ok(prev) = std::fs::read_to_string(&marker_path) {
+        if prev.trim() == today {
+            return false;
+        }
+    }
+
+    let cutoff = Utc::now() - chrono::Duration::hours(24);
+    let mut recent: Vec<String> = Vec::new();
+    for entry in history.iter().rev() {
+        let Some(at_str) = entry.get("at").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(dt) = DateTime::parse_from_rfc3339(at_str) else {
+            continue;
+        };
+        if dt.with_timezone(&Utc) < cutoff {
+            continue;
+        }
+        let title = entry
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown");
+        let res = entry
+            .get("resolution")
+            .and_then(|v| v.as_str())
+            .map(|r| format!(" [{}]", r))
+            .unwrap_or_default();
+        recent.push(format!("• {}{}", escape_html(title), escape_html(&res)));
+        if recent.len() >= 40 {
+            break;
+        }
+    }
+
+    let body = if recent.is_empty() {
+        format!(
+            "<b>Nightfeed Daily Briefing ({})</b>\nNo new downloads in the last 24 hours.",
+            escape_html(&today)
+        )
+    } else {
+        format!(
+            "<b>Nightfeed Daily Briefing ({})</b>\n{} download(s) completed in the last 24h:\n\n{}",
+            escape_html(&today),
+            recent.len(),
+            recent.join("\n")
+        )
+    };
+
+    let client = reqwest::Client::new();
+    let extra = Some(serde_json::json!({ "parse_mode": "HTML" }));
+    let mut any_ok = false;
+    for cid in &admins {
+        if send_message(&client, token, cid, &body, extra.clone())
+            .await
+            .is_ok()
+        {
+            any_ok = true;
+        }
+    }
+    if any_ok {
+        let _ = std::fs::write(&marker_path, &today);
+        append_log(
+            "telegram",
+            &format!("Sent daily briefing ({} recent item(s))", recent.len()),
+        );
+    }
+    any_ok
+}
+
 pub async fn notify_chat_text(
     settings: &AppSettings,
     chat_id: i64,
