@@ -1582,7 +1582,7 @@ impl NightfeedApp {
                                         &self.data.settings,
                                         Some(&show),
                                     )
-                                    .ignoring_min_size();
+                                    .manual_override();
                                     self.launch_download_request(StartDownloadRequest {
                                         magnet: parsed.magnet,
                                         target: DownloadTarget::Episode {
@@ -1630,7 +1630,7 @@ impl NightfeedApp {
                                         &self.data.settings,
                                         Some(&movie),
                                     )
-                                    .ignoring_min_size();
+                                    .manual_override();
                                     self.launch_download_request(StartDownloadRequest {
                                         magnet: parsed.magnet,
                                         target: DownloadTarget::Movie {
@@ -1903,7 +1903,7 @@ impl NightfeedApp {
                                 let mut quality =
                                     QualityRules::for_episode(&self.data.settings, Some(&show));
                                 if ignore_min_size {
-                                    quality = quality.ignoring_min_size();
+                                    quality = quality.manual_override();
                                 }
                                 self.launch_download_request(StartDownloadRequest {
                                     magnet: mag,
@@ -1963,7 +1963,7 @@ impl NightfeedApp {
                                 let mut quality =
                                     QualityRules::for_movie(&self.data.settings, Some(&movie));
                                 if ignore_min_size {
-                                    quality = quality.ignoring_min_size();
+                                    quality = quality.manual_override();
                                 }
                                 self.launch_download_request(StartDownloadRequest {
                                     magnet: mag,
@@ -2402,8 +2402,11 @@ impl NightfeedApp {
                             .cloned()
                             .unwrap_or_else(|| self.data.settings.movie_library_root.clone());
                         if !root.trim().is_empty() {
-                            let rules =
+                            let mut rules =
                                 QualityRules::for_movie(&self.data.settings, Some(&movie));
+                            if d.manual_override {
+                                rules = rules.manual_override();
+                            }
                             self.launch_download_request(StartDownloadRequest {
                                 magnet: d.magnet,
                                 target: DownloadTarget::Movie {
@@ -2431,7 +2434,10 @@ impl NightfeedApp {
                         .cloned()
                         .unwrap_or_else(|| self.data.settings.library_root.clone());
                     if !root.trim().is_empty() {
-                        let rules = QualityRules::for_episode(&self.data.settings, Some(&show));
+                        let mut rules = QualityRules::for_episode(&self.data.settings, Some(&show));
+                        if d.manual_override {
+                            rules = rules.manual_override();
+                        }
                         self.launch_download_request(StartDownloadRequest {
                             magnet: d.magnet,
                             target: DownloadTarget::Episode {
@@ -4302,7 +4308,7 @@ impl NightfeedApp {
                         self.set_toast("Set a TV folder in Settings first", true);
                     } else {
                         let quality =
-                            QualityRules::for_episode(&self.data.settings, Some(&show)).ignoring_min_size();
+                            QualityRules::for_episode(&self.data.settings, Some(&show)).manual_override();
                         self.launch_download_request(StartDownloadRequest {
                             magnet: pick.magnet,
                             target: DownloadTarget::Episode {
@@ -4336,7 +4342,7 @@ impl NightfeedApp {
                         self.set_toast("Set a Movie folder in Settings first", true);
                     } else {
                         let quality =
-                            QualityRules::for_movie(&self.data.settings, Some(&movie)).ignoring_min_size();
+                            QualityRules::for_movie(&self.data.settings, Some(&movie)).manual_override();
                         self.launch_download_request(StartDownloadRequest {
                             magnet: pick.magnet,
                             target: DownloadTarget::Movie {

@@ -1383,6 +1383,7 @@ mod tests {
             min_size_mb_1080p: 4000,
             min_size_mb_2160p: 8000,
             min_seeders: 8,
+            manual_override: false,
         };
         let mb = 1024 * 1024;
         assert!(check_metadata_quality("Bad.Day.2026.1080p.YTS.mp4", 1941 * mb, "Bad Day 1080p", &rules).is_err());

@@ -327,8 +327,71 @@ fn build_dest_path(target: &DownloadTarget, settings: &AppSettings, ext: &str) -
     }
 }
 
-/// Probe real video height via `ffprobe` (matching Electron's `video-probe.ts`),
-/// falling back to filename resolution detection if `ffprobe` is unavailable.
+/// Classify video resolution from pixel dimensions, accounting for widescreen
+/// letterbox-cropped releases (e.g. 1920x800 cinemascope = 1080p, 3840x1600 = 2160p).
+fn classify_video_dimensions(width: u32, height: u32) -> Option<String> {
+    if width >= 3400 || height >= 1600 {
+        Some("2160p".into())
+    } else if width >= 1700 || height >= 900 {
+        Some("1080p".into())
+    } else if width >= 1100 || height >= 650 {
+        Some("720p".into())
+    } else if height > 0 {
+        Some(format!("{}p", height))
+    } else {
+        None
+    }
+}
+
+/// Remove any older sibling video file for the same movie or episode when a replacement
+/// completes with a different extension/filename (e.g. replacing `.mp4` with `.mkv`).
+fn remove_replaced_sibling_videos(target: &DownloadTarget, new_dest: &Path) {
+    let Some(parent) = new_dest.parent() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let new_lower = new_dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ep_tag = match target {
+        DownloadTarget::Episode {
+            season, episode, ..
+        } => Some(format!("s{:02}e{:02}", season, episode)),
+        DownloadTarget::Movie { .. } => None,
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = fname.to_ascii_lowercase();
+        if lower == new_lower || lower.starts_with(".nf-") || !is_valid_video(fname) {
+            continue;
+        }
+        let matches = match &ep_tag {
+            Some(tag) => lower.contains(tag),
+            None => true, // Movie folder holds only this movie
+        };
+        if matches {
+            if fs::remove_file(&p).is_ok() {
+                append_log(
+                    "download",
+                    &format!("Overwrote previous library file: {}", p.display()),
+                );
+            }
+        }
+    }
+}
+
+/// Probe real video dimensions via `ffprobe`, falling back to filename resolution detection
+/// if `ffprobe` is unavailable.
 fn probe_video_resolution(video_path: &Path, settings: &AppSettings) -> Option<String> {
     if let Some(ffprobe) =
         detect_ffmpeg(&settings.live_tv_ffmpeg_path).and_then(|f| resolve_ffprobe(&f))
@@ -352,18 +415,16 @@ fn probe_video_resolution(video_path: &Path, settings: &AppSettings) -> Option<S
                 let text = String::from_utf8_lossy(&out.stdout);
                 if let Some(line) = text.lines().map(str::trim).find(|l| l.contains('x')) {
                     let mut parts = line.split('x');
-                    let _w = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
-                    let h = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
-                    if let Some(height) = h {
-                        if height >= 1600 {
-                            return Some("2160p".into());
-                        } else if height >= 900 {
-                            return Some("1080p".into());
-                        } else if height >= 650 {
-                            return Some("720p".into());
-                        } else if height > 0 {
-                            return Some(format!("{}p", height));
-                        }
+                    let w = parts
+                        .next()
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let h = parts
+                        .next()
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    if let Some(res) = classify_video_dimensions(w, h) {
+                        return Some(res);
                     }
                 }
             }
@@ -729,6 +790,7 @@ impl TorrentEngine {
             magnet: req.magnet.clone(),
             error: None,
             tried_info_hashes: req.tried_hashes.clone(),
+            manual_override: req.quality.manual_override,
             extra: Default::default(),
         };
 
@@ -869,11 +931,19 @@ impl TorrentEngine {
                 return;
             };
 
-            // Enforce minSizeMb & minimum resolution at 0% BEFORE downloading a single byte!
-            if let Err(reason) = check_metadata_quality(&best_rel, best_len, &torrent_name, &req.quality) {
-                append_log("download", &format!("Pre-download reject at 0%: {} ({})", torrent_name, reason));
-                engine.reject_and_try_next(&id, reason);
-                return;
+            // Enforce minSizeMb & minimum resolution at 0% BEFORE downloading a single byte
+            // (bypassed for manual user picks, manual magnet links, and .torrent uploads).
+            if !req.quality.manual_override {
+                if let Err(reason) =
+                    check_metadata_quality(&best_rel, best_len, &torrent_name, &req.quality)
+                {
+                    append_log(
+                        "download",
+                        &format!("Pre-download reject at 0%: {} ({})", torrent_name, reason),
+                    );
+                    engine.reject_and_try_next(&id, reason);
+                    return;
+                }
             }
 
             // Early tvshow.nfo upsert as soon as an episode download begins (matches Electron)
@@ -1296,67 +1366,71 @@ impl TorrentEngine {
                                 return FinalizeOutcome::Failed;
                             };
 
-                            // Post-download ffprobe resolution + real file size verification (matches Electron)
+                            // Post-download ffprobe resolution + real file size verification.
+                            // Manual downloads always override quality/size rejections while still
+                            // recording the probed resolution for library metadata.
                             let probed_res = probe_video_resolution(&src_path, &job.settings);
                             let file_bytes = fs::metadata(&src_path).map(|m| m.len()).unwrap_or(0);
-                            if let Some(ref res) = probed_res {
-                                if !meets_min_resolution(Some(res.as_str()), &job.quality.minimum) {
-                                    let reason = format!(
-                                        "Verified resolution {} is below minimum {}",
-                                        res, job.quality.minimum
-                                    );
-                                    append_log(
-                                        "download",
-                                        &format!("Post-download reject: {} ({})", job.item.name, reason),
-                                    );
-                                    let _ = fs::remove_dir_all(&job.work_dir);
-                            if let Some(ref src_tor) = job.source_torrent_file {
-                                let _ = fs::remove_file(src_tor);
-                            }
-                                    let mut tried = job.item.tried_info_hashes.clone();
-                                    if !job.item.info_hash.is_empty()
-                                        && !tried.contains(&job.item.info_hash)
-                                    {
-                                        tried.push(job.item.info_hash.clone());
+                            if !job.quality.manual_override {
+                                if let Some(ref res) = probed_res {
+                                    if !meets_min_resolution(Some(res.as_str()), &job.quality.minimum) {
+                                        let reason = format!(
+                                            "Verified resolution {} is below minimum {}",
+                                            res, job.quality.minimum
+                                        );
+                                        append_log(
+                                            "download",
+                                            &format!("Post-download reject: {} ({})", job.item.name, reason),
+                                        );
+                                        let _ = fs::remove_dir_all(&job.work_dir);
+                                        if let Some(ref src_tor) = job.source_torrent_file {
+                                            let _ = fs::remove_file(src_tor);
+                                        }
+                                        let mut tried = job.item.tried_info_hashes.clone();
+                                        if !job.item.info_hash.is_empty()
+                                            && !tried.contains(&job.item.info_hash)
+                                        {
+                                            tried.push(job.item.info_hash.clone());
+                                        }
+                                        return FinalizeOutcome::Rejected {
+                                            item: job.item,
+                                            reason,
+                                            candidates: job.candidates,
+                                            tried_hashes: tried,
+                                            target: job.target,
+                                            quality: job.quality,
+                                        };
                                     }
-                                    return FinalizeOutcome::Rejected {
-                                        item: job.item,
-                                        reason,
-                                        candidates: job.candidates,
-                                        tried_hashes: tried,
-                                        target: job.target,
-                                        quality: job.quality,
-                                    };
-                                }
-                                let min_mb = job.quality.min_mb_for(res);
-                                if min_mb > 0 && file_bytes < min_mb.saturating_mul(1024 * 1024) {
-                                    let actual_mb = file_bytes / (1024 * 1024);
-                                    let reason = format!(
-                                        "Verified file too small for {} ({} MB < {} MB)",
-                                        res, actual_mb, min_mb
-                                    );
-                                    append_log(
-                                        "download",
-                                        &format!("Post-download reject: {} ({})", job.item.name, reason),
-                                    );
-                                    let _ = fs::remove_dir_all(&job.work_dir);
-                            if let Some(ref src_tor) = job.source_torrent_file {
-                                let _ = fs::remove_file(src_tor);
-                            }
-                                    let mut tried = job.item.tried_info_hashes.clone();
-                                    if !job.item.info_hash.is_empty()
-                                        && !tried.contains(&job.item.info_hash)
-                                    {
-                                        tried.push(job.item.info_hash.clone());
+                                    let min_mb = job.quality.min_mb_for(res);
+                                    if min_mb > 0 && file_bytes < min_mb.saturating_mul(1024 * 1024) {
+                                        let actual_mb = file_bytes / (1024 * 1024);
+                                        let reason = format!(
+                                            "Verified file too small for {} ({} MB < {} MB)",
+                                            res, actual_mb, min_mb
+                                        );
+                                        append_log(
+                                            "download",
+                                            &format!("Post-download reject: {} ({})", job.item.name, reason),
+                                        );
+                                        let _ = fs::remove_dir_all(&job.work_dir);
+                                        if let Some(ref src_tor) = job.source_torrent_file {
+                                            let _ = fs::remove_file(src_tor);
+                                        }
+                                        let mut tried = job.item.tried_info_hashes.clone();
+                                        if !job.item.info_hash.is_empty()
+                                            && !tried.contains(&job.item.info_hash)
+                                        {
+                                            tried.push(job.item.info_hash.clone());
+                                        }
+                                        return FinalizeOutcome::Rejected {
+                                            item: job.item,
+                                            reason,
+                                            candidates: job.candidates,
+                                            tried_hashes: tried,
+                                            target: job.target,
+                                            quality: job.quality,
+                                        };
                                     }
-                                    return FinalizeOutcome::Rejected {
-                                        item: job.item,
-                                        reason,
-                                        candidates: job.candidates,
-                                        tried_hashes: tried,
-                                        target: job.target,
-                                        quality: job.quality,
-                                    };
                                 }
                             }
 
@@ -1369,6 +1443,7 @@ impl TorrentEngine {
                                 append_log("download", &format!("Move failed: {}", e));
                                 return FinalizeOutcome::Failed;
                             }
+                            remove_replaced_sibling_videos(&job.target, &dest);
                             let _ = fs::remove_dir_all(&job.work_dir);
                             if let Some(ref src_tor) = job.source_torrent_file {
                                 let _ = fs::remove_file(src_tor);
@@ -1516,6 +1591,30 @@ mod unit_tests {
         assert_eq!(rqbit_mbps_to_bps(0.0), 0.0);
         assert_eq!(rqbit_mbps_to_bps(-5.0), 0.0);
         assert_eq!(rqbit_mbps_to_bps(f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn widescreen_cinemascope_dimensions_classify_accurately() {
+        // 2.39:1 cinemascope 1080p YTS/WEB-DL movie is 1920x800 -> must be 1080p, NOT 720p!
+        assert_eq!(classify_video_dimensions(1920, 800).as_deref(), Some("1080p"));
+        assert_eq!(classify_video_dimensions(1920, 1080).as_deref(), Some("1080p"));
+        assert_eq!(classify_video_dimensions(3840, 1600).as_deref(), Some("2160p"));
+        assert_eq!(classify_video_dimensions(1280, 534).as_deref(), Some("720p"));
+        assert_eq!(classify_video_dimensions(720, 480).as_deref(), Some("480p"));
+    }
+
+    #[test]
+    fn manual_override_clears_all_quality_and_size_floors() {
+        let mut s = AppSettings::default();
+        s.minimum_resolution = "1080p".into();
+        s.min_size_mb_movie_1080p = 4000;
+        let q = QualityRules::for_movie(&s, None).manual_override();
+        assert!(q.manual_override);
+        assert_eq!(q.minimum, "any");
+        assert_eq!(q.min_size_mb_720p, 0);
+        assert_eq!(q.min_size_mb_1080p, 0);
+        assert_eq!(q.min_size_mb_2160p, 0);
+        assert!(meets_min_resolution(Some("480p"), &q.minimum));
     }
 }
 

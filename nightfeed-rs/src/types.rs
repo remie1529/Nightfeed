@@ -655,6 +655,8 @@ pub struct DownloadItem {
     pub error: Option<String>,
     #[serde(default)]
     pub tried_info_hashes: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_override: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -838,6 +840,9 @@ pub struct QualityRules {
     pub min_size_mb_1080p: u64,
     pub min_size_mb_2160p: u64,
     pub min_seeders: u64,
+    /// When true (user manually picked a torrent, pasted a magnet, or uploaded a .torrent),
+    /// bypass all pre-download and post-download resolution/size rejections.
+    pub manual_override: bool,
 }
 
 impl QualityRules {
@@ -866,6 +871,7 @@ impl QualityRules {
             min_size_mb_1080p: min_1080,
             min_size_mb_2160p: min_2160,
             min_seeders: settings.min_seeders,
+            manual_override: false,
         }
     }
 
@@ -892,13 +898,19 @@ impl QualityRules {
             min_size_mb_1080p: settings.min_size_mb_movie_1080p,
             min_size_mb_2160p: settings.min_size_mb_movie_2160p,
             min_seeders: settings.min_seeders,
+            manual_override: false,
         }
     }
 
-    pub fn ignoring_min_size(mut self) -> Self {
+    /// Bypass all resolution and minimum-size rejections for manually added torrents
+    /// (torrent search picks, manual magnet links, and `.torrent` file uploads).
+    pub fn manual_override(mut self) -> Self {
+        self.minimum = "any".into();
         self.min_size_mb_720p = 0;
         self.min_size_mb_1080p = 0;
         self.min_size_mb_2160p = 0;
+        self.min_seeders = 0;
+        self.manual_override = true;
         self
     }
 
