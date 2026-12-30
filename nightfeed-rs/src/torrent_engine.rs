@@ -2,6 +2,7 @@ use crate::live_tv::{detect_ffmpeg, resolve_ffprobe};
 use crate::nfo;
 use crate::search::{
     check_metadata_quality, detect_resolution, extract_info_hash, meets_min_resolution,
+    title_matches_episode,
 };
 use crate::store::{
     append_log, resolve_episode_save_dir, resolve_movie_save_dir, sanitize_name,
@@ -1114,13 +1115,62 @@ impl TorrentEngine {
                 return;
             }
 
-            // Pick the largest non-sample video file
-            let best = files
-                .iter()
-                .filter(|(_, n, _)| is_valid_video(n) && !is_sample(n))
-                .max_by_key(|(_, _, len)| *len)
-                .or_else(|| files.iter().filter(|(_, n, _)| is_valid_video(n)).max_by_key(|(_, _, len)| *len))
-                .cloned();
+            // Pick the best playable video file:
+            // - For TV episodes: strongly prefer a video file matching SxxExx (so even if a
+            //   torrent is a multi-file pack, we select ONLY the requested episode), and for
+            //   non-manual auto-hunt downloads reject at 0% if neither the file nor torrent name
+            //   matches SxxExx (prevents downloading a wrong episode or bare season pack).
+            let best = match &req.target {
+                DownloadTarget::Episode {
+                    season, episode, ..
+                } => {
+                    let ep_match = files
+                        .iter()
+                        .filter(|(_, n, _)| {
+                            is_valid_video(n)
+                                && !is_sample(n)
+                                && title_matches_episode(n, *season, *episode)
+                        })
+                        .max_by_key(|(_, _, len)| *len)
+                        .cloned();
+                    if let Some(m) = ep_match {
+                        Some(m)
+                    } else if !req.quality.manual_override
+                        && !title_matches_episode(&torrent_name, *season, *episode)
+                    {
+                        let reason = format!(
+                            "Torrent metadata '{}' does not contain S{:02}E{:02}",
+                            torrent_name, season, episode
+                        );
+                        append_log("download", &format!("Pre-download reject at 0%: {}", reason));
+                        engine.reject_and_try_next(&id, reason);
+                        return;
+                    } else {
+                        files
+                            .iter()
+                            .filter(|(_, n, _)| is_valid_video(n) && !is_sample(n))
+                            .max_by_key(|(_, _, len)| *len)
+                            .or_else(|| {
+                                files
+                                    .iter()
+                                    .filter(|(_, n, _)| is_valid_video(n))
+                                    .max_by_key(|(_, _, len)| *len)
+                            })
+                            .cloned()
+                    }
+                }
+                DownloadTarget::Movie { .. } => files
+                    .iter()
+                    .filter(|(_, n, _)| is_valid_video(n) && !is_sample(n))
+                    .max_by_key(|(_, _, len)| *len)
+                    .or_else(|| {
+                        files
+                            .iter()
+                            .filter(|(_, n, _)| is_valid_video(n))
+                            .max_by_key(|(_, _, len)| *len)
+                    })
+                    .cloned(),
+            };
 
             let Some((best_idx, best_rel, best_len)) = best else {
                 engine.reject_and_try_next(&id, "No playable video file found in torrent".into());

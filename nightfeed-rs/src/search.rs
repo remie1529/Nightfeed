@@ -1,3 +1,4 @@
+use crate::store::append_log;
 use crate::types::{AppSettings, QualityRules, SearchResult};
 use anyhow::{anyhow, Result};
 use regex::Regex;
@@ -125,7 +126,18 @@ pub fn is_multi_episode_pack(title: &str) -> bool {
         .get_or_init(|| Regex::new(r"(?i)\bseason\s+\d+\b").unwrap())
         .is_match(&t)
         && !RE_EP
-            .get_or_init(|| Regex::new(r"(?i)s\d{2}e\d{2}").unwrap())
+            .get_or_init(|| Regex::new(r"(?i)s\d{1,2}e\d{1,3}").unwrap())
+            .is_match(&t)
+    {
+        return true;
+    }
+    // Reject bare season packs like "Anne.Rices.Mayfair.Witches.S03.WEBDL.1080p" (has S03, no E01)
+    static RE_BARE_SEASON: OnceLock<Regex> = OnceLock::new();
+    if RE_BARE_SEASON
+        .get_or_init(|| Regex::new(r"(?i)\bs\d{1,2}\b").unwrap())
+        .is_match(&t)
+        && !RE_EP
+            .get_or_init(|| Regex::new(r"(?i)s\d{1,2}e\d{1,3}").unwrap())
             .is_match(&t)
     {
         return true;
@@ -1051,6 +1063,10 @@ async fn search_rss_feed(
         Ok(x) => x,
         Err(err) => {
             if let Some(bin) = webclaw_bin {
+                append_log(
+                    "webclaw",
+                    &format!("Fallback {} (direct failed: {})", source, err),
+                );
                 crate::webclaw::fetch_raw_html(&bin, &url, 15).await?
             } else {
                 return Err(err);
@@ -1270,6 +1286,7 @@ async fn search_tpbmirror(
             }
         }
         if let Some(ref bin) = webclaw_bin {
+            append_log("webclaw", &format!("Fallback tpbmirror: {}", url));
             if let Ok(html) = crate::webclaw::fetch_raw_html(bin, url, 15).await {
                 if html.to_ascii_lowercase().contains("magnet:?") {
                     return Ok(parse_tpb_mirror_html(&html));
@@ -1320,6 +1337,7 @@ fn parse_uindex_html(html: &str) -> Vec<SearchResult> {
                     .captures(&magnet)
                     .and_then(|c| urlencoding::decode(&c[1]).ok().map(|s| s.into_owned()))
                     .map(|s| s.replace('+', " "))
+                    .filter(|t| !t.trim().is_empty())
             })
             .unwrap_or_default();
         if title.trim().is_empty() {
@@ -1381,6 +1399,15 @@ fn parse_uindex_html(html: &str) -> Vec<SearchResult> {
     out
 }
 
+fn extract_html_title(html: &str) -> String {
+    static RE_TITLE: OnceLock<Regex> = OnceLock::new();
+    RE_TITLE
+        .get_or_init(|| Regex::new(r"(?is)<title[^>]*>([\s\S]*?)</title>").unwrap())
+        .captures(html)
+        .map(|c| strip_html_tags(&c[1]))
+        .unwrap_or_default()
+}
+
 async fn search_uindex(
     webclaw_bin: std::path::PathBuf,
     query: String,
@@ -1393,7 +1420,29 @@ async fn search_uindex(
         cat
     );
     let html = crate::webclaw::fetch_raw_html(&webclaw_bin, &url, 20).await?;
-    Ok(parse_uindex_html(&html))
+    let parsed = parse_uindex_html(&html);
+    if parsed.is_empty() {
+        let page_title = extract_html_title(&html);
+        let mag_cnt = html.matches("magnet:?").count();
+        let tr_cnt = html.matches("<tr").count();
+        append_log(
+            "webclaw",
+            &format!(
+                "UIndex query=\"{}\" -> 0 parsed ({:.1} KB HTML, title=\"{}\", magnets={}, rows={})",
+                query,
+                html.len() as f64 / 1024.0,
+                page_title,
+                mag_cnt,
+                tr_cnt
+            ),
+        );
+    } else {
+        append_log(
+            "webclaw",
+            &format!("UIndex query=\"{}\" -> {} hit(s)", query, parsed.len()),
+        );
+    }
+    Ok(parsed)
 }
 
 async fn search_animetosho(client: reqwest::Client, query: String) -> Result<Vec<SearchResult>> {
@@ -1786,9 +1835,11 @@ async fn run_parallel_indexers(
     }
 
     let mut by_hash: HashMap<String, SearchResult> = HashMap::new();
+    let mut per_source: HashMap<String, usize> = HashMap::new();
     while let Some(res) = set.join_next().await {
         if let Ok(Ok(list)) = res {
             for item in list {
+                *per_source.entry(item.source.clone()).or_insert(0) += 1;
                 let key = if item.info_hash.is_empty() {
                     item.magnet.clone()
                 } else {
@@ -1813,7 +1864,30 @@ async fn run_parallel_indexers(
             }
         }
     }
+    let mut src_parts: Vec<String> = per_source
+        .into_iter()
+        .map(|(k, v)| format!("{}={}", k, v))
+        .collect();
+    src_parts.sort();
+    append_log(
+        "search",
+        &format!(
+            "Indexers for \"{}\" (uindex={}, webclaw={}): {} unique raw hit(s) [{}]",
+            query,
+            src.uindex,
+            webclaw_bin.is_some(),
+            by_hash.len(),
+            src_parts.join(", ")
+        ),
+    );
     by_hash.into_values().collect()
+}
+
+fn clean_search_query_name(name: &str) -> String {
+    name.replace(['\'', '’', ':'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub async fn search_episode_torrents(
@@ -1824,8 +1898,10 @@ pub async fn search_episode_torrents(
     preferred: &str,
     imdb_id: Option<&str>,
 ) -> Vec<SearchResult> {
-    let query = format!("{} S{:02}E{:02}", show_name, season, episode);
+    let clean_name = clean_search_query_name(show_name);
+    let query = format!("{} S{:02}E{:02}", clean_name, season, episode);
     let raw = run_parallel_indexers(settings, &query, false, imdb_id).await;
+    let raw_count = raw.len();
     let mut filtered: Vec<SearchResult> = raw
         .into_iter()
         .filter(|r| {
@@ -1835,6 +1911,17 @@ pub async fn search_episode_torrents(
                 && title_matches_episode_show(&r.title, show_name)
         })
         .collect();
+    append_log(
+        "search",
+        &format!(
+            "Episode filter for \"{} S{:02}E{:02}\": {}/{} kept",
+            show_name,
+            season,
+            episode,
+            filtered.len(),
+            raw_count
+        ),
+    );
     filtered.sort_by(|a, b| {
         let ap = (a.resolution.as_deref() == Some(preferred)) as u8;
         let bp = (b.resolution.as_deref() == Some(preferred)) as u8;
@@ -1852,9 +1939,10 @@ pub async fn search_movie_torrents(
     preferred: &str,
     imdb_id: Option<&str>,
 ) -> Vec<SearchResult> {
+    let clean_title = clean_search_query_name(title);
     let query = match year {
-        Some(y) => format!("{} {}", title, y),
-        None => title.to_string(),
+        Some(y) => format!("{} {}", clean_title, y),
+        None => clean_title,
     };
     let (raw, akas) = tokio::join!(
         run_parallel_indexers(settings, &query, true, imdb_id),
@@ -2012,5 +2100,13 @@ mod tests {
         assert_eq!(ui_res[0].leechers, 53);
         assert_eq!(ui_res[0].resolution.as_deref(), Some("2160p"));
         assert!(ui_res[0].published_at.is_some());
+
+        // Bare season packs without an episode number must be rejected as multi-episode packs
+        assert!(is_multi_episode_pack("Anne.Rices.Mayfair.Witches.S03.WEBDL.1080p"));
+        assert!(!is_multi_episode_pack("Anne.Rices.Mayfair.Witches.S03E01.WEBDL.1080p"));
+        assert_eq!(
+            clean_search_query_name("Anne Rice's Mayfair Witches"),
+            "Anne Rices Mayfair Witches"
+        );
     }
 }

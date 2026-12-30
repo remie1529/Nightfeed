@@ -293,6 +293,8 @@ try {
 }
 
 async fn run_webclaw_cli(bin: &Path, args: &[String], timeout_secs: u64) -> Result<String> {
+    let started = std::time::Instant::now();
+    let target_url = args.first().map(String::as_str).unwrap_or("");
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
@@ -303,21 +305,48 @@ async fn run_webclaw_cli(bin: &Path, args: &[String], timeout_secs: u64) -> Resu
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     let fut = cmd.output();
-    let out = tokio::time::timeout(Duration::from_secs(timeout_secs.saturating_add(5)), fut)
+    let out = match tokio::time::timeout(Duration::from_secs(timeout_secs.saturating_add(5)), fut)
         .await
-        .map_err(|_| anyhow!("webclaw timed out after {}s", timeout_secs))?
-        .with_context(|| format!("Failed to run {}", bin.display()))?;
+    {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            let msg = format!("Failed to run {}: {}", bin.display(), e);
+            append_log("webclaw", &format!("EXEC ERROR {}: {}", target_url, msg));
+            return Err(anyhow!(msg));
+        }
+        Err(_) => {
+            let msg = format!("webclaw timed out after {}s", timeout_secs);
+            append_log("webclaw", &format!("TIMEOUT {}: {}", target_url, msg));
+            return Err(anyhow!(msg));
+        }
+    };
 
+    let elapsed_ms = started.elapsed().as_millis();
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let msg = stderr.trim();
-        return Err(anyhow!(
-            "webclaw exited with {}: {}",
-            out.status,
-            if msg.is_empty() { "unknown error" } else { msg }
-        ));
+        let detail = if msg.is_empty() { "unknown error" } else { msg };
+        let short: String = detail.chars().take(240).collect();
+        append_log(
+            "webclaw",
+            &format!(
+                "FAILED {} ({}ms, {}): {}",
+                target_url, elapsed_ms, out.status, short
+            ),
+        );
+        return Err(anyhow!("webclaw exited with {}: {}", out.status, detail));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    append_log(
+        "webclaw",
+        &format!(
+            "OK {} ({:.1} KB in {}ms)",
+            target_url,
+            stdout.len() as f64 / 1024.0,
+            elapsed_ms
+        ),
+    );
+    Ok(stdout)
 }
 
 /// Fetch raw HTML/XML/text for a URL using webclaw's Chrome TLS profile.
@@ -326,6 +355,8 @@ pub async fn fetch_raw_html(bin: &Path, url: &str, timeout_secs: u64) -> Result<
     let secs = timeout_secs.clamp(5, 60);
     let args = vec![
         safe_url,
+        "--format".into(),
+        "html".into(),
         "--raw-html".into(),
         "--url-encoded".into(),
         "--browser".into(),

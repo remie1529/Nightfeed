@@ -1754,6 +1754,18 @@ impl NightfeedApp {
                     }
                 }
                 BgEvent::WebclawDetected { path, version } => {
+                    if let Some(ref p) = path {
+                        append_log(
+                            "webclaw",
+                            &format!(
+                                "Detected webclaw {} at {}",
+                                version.as_deref().unwrap_or("(unknown version)"),
+                                p.display()
+                            ),
+                        );
+                    } else {
+                        append_log("webclaw", "Webclaw not installed");
+                    }
                     self.webclaw_detected_path = path;
                     self.webclaw_version = version;
                 }
