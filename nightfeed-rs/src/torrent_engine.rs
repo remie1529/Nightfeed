@@ -94,6 +94,46 @@ pub enum EngineEvent {
 
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 
+/// Pure helper for stall tracking so we never poison `last_progress_bytes` during
+/// `state=initializing` (when librqbit reports disk hash-check bytes up to 100% before
+/// dropping back to the real resumed byte count in `state=live`).
+/// Returns `true` if the job should be considered stalled and auto-abandoned.
+fn update_stall_tracker(
+    is_live: bool,
+    manual_override: bool,
+    progress_bytes: u64,
+    fetched_bytes: u64,
+    last_progress_bytes: &mut u64,
+    last_fetched_bytes: &mut u64,
+    last_progress_at: &mut Instant,
+    now: Instant,
+) -> bool {
+    if !is_live {
+        // Still hash-checking existing files or initializing — never latch progress high-water
+        // marks and never accrue stall time.
+        *last_progress_at = now;
+        return false;
+    }
+    if progress_bytes < *last_progress_bytes {
+        // Re-sync downward if a recheck or state transition lowered verified bytes.
+        *last_progress_bytes = progress_bytes;
+        *last_progress_at = now;
+    } else if progress_bytes >= last_progress_bytes.saturating_add(1024) {
+        *last_progress_bytes = progress_bytes;
+        *last_progress_at = now;
+    }
+    if fetched_bytes < *last_fetched_bytes {
+        *last_fetched_bytes = fetched_bytes;
+    } else if fetched_bytes >= last_fetched_bytes.saturating_add(16 * 1024) {
+        *last_fetched_bytes = fetched_bytes;
+        *last_progress_at = now;
+    }
+    if manual_override {
+        return false;
+    }
+    now.saturating_duration_since(*last_progress_at).as_secs() >= STUCK_NO_PROGRESS_SECS
+}
+
 struct ActiveJob {
     item: DownloadItem,
     rqbit_id: Option<usize>,
@@ -107,6 +147,7 @@ struct ActiveJob {
     selected_file_rel: Option<String>,
     source_torrent_file: Option<PathBuf>,
     last_progress_bytes: u64,
+    last_fetched_bytes: u64,
     last_progress_at: Instant,
     started_at: Instant,
     last_stats_log: Instant,
@@ -292,7 +333,12 @@ fn is_sample(name: &str) -> bool {
     lower.contains("sample") || lower.contains("trailer")
 }
 
-fn build_dest_path(target: &DownloadTarget, settings: &AppSettings, ext: &str) -> PathBuf {
+fn build_dest_path(
+    target: &DownloadTarget,
+    settings: &AppSettings,
+    ext: &str,
+    resolution: Option<&str>,
+) -> PathBuf {
     match target {
         DownloadTarget::Episode {
             show,
@@ -318,11 +364,17 @@ fn build_dest_path(target: &DownloadTarget, settings: &AppSettings, ext: &str) -
         DownloadTarget::Movie { movie, movie_root } => {
             let movie_dir = resolve_movie_save_dir(movie, settings, movie_root);
             let clean = sanitize_name_compact(&movie.title);
-            let folder = match movie.release_year {
+            let base = match movie.release_year {
                 Some(y) if y > 1800 => format!("{} ({})", clean, y),
                 _ => clean,
             };
-            movie_dir.join(format!("{}.{}", folder, ext))
+            // Include resolution suffix on movie files (Plex/Kodi multi-version naming) so
+            // multiple qualities (e.g. 1080p and 2160p/4K) coexist cleanly in the same folder.
+            let filename = match resolution.map(str::trim).filter(|r| !r.is_empty()) {
+                Some(res) => format!("{} - {}.{}", base, res, ext),
+                None => format!("{}.{}", base, ext),
+            };
+            movie_dir.join(filename)
         }
     }
 }
@@ -343,9 +395,15 @@ fn classify_video_dimensions(width: u32, height: u32) -> Option<String> {
     }
 }
 
-/// Remove any older sibling video file for the same movie or episode when a replacement
-/// completes with a different extension/filename (e.g. replacing `.mp4` with `.mkv`).
-fn remove_replaced_sibling_videos(target: &DownloadTarget, new_dest: &Path) {
+/// Remove any older sibling video file replaced by `new_dest`:
+/// - Episodes: removes older sibling files for the same `SxxExx` (different extension/title).
+/// - Movies: allows multiple resolutions (e.g. `1080p` and `2160p`/4K) to coexist side-by-side,
+///   so only removes an older sibling movie file if it has the *same* explicit resolution tag.
+fn remove_replaced_sibling_videos(
+    target: &DownloadTarget,
+    new_dest: &Path,
+    new_resolution: Option<&str>,
+) {
     let Some(parent) = new_dest.parent() else {
         return;
     };
@@ -377,7 +435,10 @@ fn remove_replaced_sibling_videos(target: &DownloadTarget, new_dest: &Path) {
         }
         let matches = match &ep_tag {
             Some(tag) => lower.contains(tag),
-            None => true, // Movie folder holds only this movie
+            None => match new_resolution {
+                Some(res) => detect_resolution(fname).as_deref() == Some(res),
+                None => false,
+            },
         };
         if matches {
             if fs::remove_file(&p).is_ok() {
@@ -811,6 +872,7 @@ impl TorrentEngine {
                     selected_file_rel: None,
                     source_torrent_file: req.source_torrent_file.clone(),
                     last_progress_bytes: 0,
+                    last_fetched_bytes: 0,
                     last_progress_at: Instant::now(),
                     started_at: Instant::now(),
                     last_stats_log: Instant::now(),
@@ -1014,6 +1076,7 @@ impl TorrentEngine {
                             job.item.name = torrent_name;
                             job.item.status = "downloading".into();
                             job.last_progress_bytes = 0;
+                            job.last_fetched_bytes = 0;
                             job.last_progress_at = now;
                             job.started_at = now;
                             job.last_stats_log = now;
@@ -1189,10 +1252,22 @@ impl TorrentEngine {
                         job.item.upload_speed = ul_bps;
                         job.item.num_peers = peers;
                         job.item.num_seeders = seeders;
-                        if st.progress_bytes >= job.last_progress_bytes.saturating_add(1024) {
-                            job.last_progress_bytes = st.progress_bytes;
-                            job.last_progress_at = Instant::now();
-                        }
+                        let is_live = st.live.is_some();
+                        let fetched_bytes = st
+                            .live
+                            .as_ref()
+                            .map(|l| l.snapshot.fetched_bytes)
+                            .unwrap_or(0);
+                        let is_stalled = update_stall_tracker(
+                            is_live,
+                            job.quality.manual_override,
+                            st.progress_bytes,
+                            fetched_bytes,
+                            &mut job.last_progress_bytes,
+                            &mut job.last_fetched_bytes,
+                            &mut job.last_progress_at,
+                            Instant::now(),
+                        );
                         if job.last_stats_log.elapsed().as_secs() >= STATS_LOG_INTERVAL_SECS {
                             job.last_stats_log = Instant::now();
                             let elapsed_s = job.started_at.elapsed().as_secs_f64().max(0.1);
@@ -1270,7 +1345,7 @@ impl TorrentEngine {
                         changed = true;
                         if st.finished {
                             completed_ids.push(id.clone());
-                        } else if job.last_progress_at.elapsed().as_secs() >= STUCK_NO_PROGRESS_SECS {
+                        } else if is_stalled {
                             stalled_ids.push(id.clone());
                         }
                     }
@@ -1304,7 +1379,10 @@ impl TorrentEngine {
                             append_log(
                                 "download",
                                 &format!(
-                                    "Abandoned stalled download (60m no progress): {}",
+                                    "Abandoned stalled download ({}m no progress, verified={:.1} MB, fetched={:.1} MB): {}",
+                                    STUCK_NO_PROGRESS_SECS / 60,
+                                    job.last_progress_bytes as f64 / MIB_TO_BYTES,
+                                    job.last_fetched_bytes as f64 / MIB_TO_BYTES,
                                     job.item.name
                                 ),
                             );
@@ -1438,12 +1516,21 @@ impl TorrentEngine {
                                 .extension()
                                 .and_then(|e| e.to_str())
                                 .unwrap_or("mkv");
-                            let dest = build_dest_path(&job.target, &job.settings, ext);
+                            let dest = build_dest_path(
+                                &job.target,
+                                &job.settings,
+                                ext,
+                                probed_res.as_deref(),
+                            );
                             if let Err(e) = move_file_cross_device(&src_path, &dest) {
                                 append_log("download", &format!("Move failed: {}", e));
                                 return FinalizeOutcome::Failed;
                             }
-                            remove_replaced_sibling_videos(&job.target, &dest);
+                            remove_replaced_sibling_videos(
+                                &job.target,
+                                &dest,
+                                probed_res.as_deref(),
+                            );
                             let _ = fs::remove_dir_all(&job.work_dir);
                             if let Some(ref src_tor) = job.source_torrent_file {
                                 let _ = fs::remove_file(src_tor);
@@ -1615,6 +1702,98 @@ mod unit_tests {
         assert_eq!(q.min_size_mb_1080p, 0);
         assert_eq!(q.min_size_mb_2160p, 0);
         assert!(meets_min_resolution(Some("480p"), &q.minimum));
+    }
+
+    #[test]
+    fn stall_tracker_ignores_initializing_hash_check_and_protects_manual_downloads() {
+        let t0 = Instant::now();
+        let mut last_prog = 0u64;
+        let mut last_fetch = 0u64;
+        let mut last_at = t0;
+        let mb = 1024 * 1024;
+
+        // Resumed 28 GB download hash-checks up to 25 GB during state=initializing:
+        assert!(!update_stall_tracker(
+            false, false, 25_392 * mb, 0, &mut last_prog, &mut last_fetch, &mut last_at, t0 + Duration::from_secs(30)
+        ));
+        assert_eq!(last_prog, 0, "initializing hash-check must not poison last_progress_bytes");
+
+        // Enters live state at 1,229 MB verified:
+        assert!(!update_stall_tracker(
+            true, false, 1_229 * mb, 7 * mb, &mut last_prog, &mut last_fetch, &mut last_at, t0 + Duration::from_secs(45)
+        ));
+        assert_eq!(last_prog, 1_229 * mb);
+
+        // Downloads steadily over 61 minutes (would have tripped old poisoned high-water mark!):
+        assert!(!update_stall_tracker(
+            true, false, 18_605 * mb, 20_168 * mb, &mut last_prog, &mut last_fetch, &mut last_at, t0 + Duration::from_secs(3700)
+        ));
+
+        // Even if piece completion pauses while chunks are still arriving in fetched_bytes, NOT stalled:
+        assert!(!update_stall_tracker(
+            true, false, 18_605 * mb, 20_203 * mb, &mut last_prog, &mut last_fetch, &mut last_at, t0 + Duration::from_secs(7500)
+        ));
+
+        // Auto-hunt download with 0 new verified AND 0 new fetched bytes for 60+ min -> stalled:
+        assert!(update_stall_tracker(
+            true, false, 18_605 * mb, 20_203 * mb, &mut last_prog, &mut last_fetch, &mut last_at, t0 + Duration::from_secs(7500 + STUCK_NO_PROGRESS_SECS)
+        ));
+
+        // Manual download NEVER auto-abandons even after 60+ min idle:
+        assert!(!update_stall_tracker(
+            true, true, 18_605 * mb, 20_203 * mb, &mut last_prog, &mut last_fetch, &mut last_at, t0 + Duration::from_secs(7500 + STUCK_NO_PROGRESS_SECS * 2)
+        ));
+    }
+
+    #[test]
+    fn movie_multi_resolution_keeps_both_1080p_and_4k_files() {
+        let tmp = std::env::temp_dir().join("nightfeed-rs-multi-res-movie-test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let movie = Movie {
+            tmdb_id: 1,
+            title: "The Hunger Games Sunrise on the Reaping".into(),
+            release_year: Some(2026),
+            ..Default::default()
+        };
+        let mut settings = AppSettings::default();
+        settings.movie_library_root = tmp.to_string_lossy().to_string();
+        settings.movie_library_roots = vec![settings.movie_library_root.clone()];
+
+        let target = DownloadTarget::Movie {
+            movie,
+            movie_root: settings.movie_library_root.clone(),
+        };
+
+        let p1080 = build_dest_path(&target, &settings, "mp4", Some("1080p"));
+        let p2160 = build_dest_path(&target, &settings, "mkv", Some("2160p"));
+        assert_ne!(p1080, p2160);
+        assert!(p1080.file_name().unwrap().to_string_lossy().ends_with(" - 1080p.mp4"));
+        assert!(p2160.file_name().unwrap().to_string_lossy().ends_with(" - 2160p.mkv"));
+
+        fs::create_dir_all(p1080.parent().unwrap()).unwrap();
+        let legacy = p1080.parent().unwrap().join("The Hunger Games Sunrise on the Reaping (2026).mp4");
+        fs::write(&legacy, b"legacy").unwrap();
+        fs::write(&p1080, b"1080p-mp4").unwrap();
+        fs::write(&p2160, b"4k-mkv").unwrap();
+
+        // Finishing 2160p must NOT delete 1080p or legacy copy:
+        remove_replaced_sibling_videos(&target, &p2160, Some("2160p"));
+        assert!(p2160.exists());
+        assert!(p1080.exists());
+        assert!(legacy.exists());
+
+        // Replacing 1080p .mp4 with a new 1080p .mkv replaces ONLY the 1080p .mp4, keeping 2160p + legacy:
+        let p1080_mkv = build_dest_path(&target, &settings, "mkv", Some("1080p"));
+        fs::write(&p1080_mkv, b"1080p-mkv").unwrap();
+        remove_replaced_sibling_videos(&target, &p1080_mkv, Some("1080p"));
+        assert!(!p1080.exists());
+        assert!(p1080_mkv.exists());
+        assert!(p2160.exists());
+        assert!(legacy.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
 

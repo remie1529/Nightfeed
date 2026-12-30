@@ -215,5 +215,7 @@ pub fn launch_installer_and_exit(installer_path: &PathBuf) -> Result<()> {
     Command::new(installer_path)
         .spawn()
         .with_context(|| format!("Failed to launch {}", installer_path.display()))?;
+    // Clear session.lock before exiting so the crash watchdog knows this is an intentional update restart.
+    crate::sys_win::clear_session_lock();
     std::process::exit(0);
 }

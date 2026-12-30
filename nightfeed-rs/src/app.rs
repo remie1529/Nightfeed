@@ -856,7 +856,12 @@ impl NightfeedApp {
                                 m.status = "downloaded".into();
                                 m.local_path = Some(dest_path.clone());
                                 if let Some(ref res) = probed_resolution {
-                                    m.downloaded_resolution = Some(res.clone());
+                                    let existing_rank =
+                                        search::resolution_rank(m.downloaded_resolution.as_deref());
+                                    let new_rank = search::resolution_rank(Some(res.as_str()));
+                                    if new_rank >= existing_rank || m.downloaded_resolution.is_none() {
+                                        m.downloaded_resolution = Some(res.clone());
+                                    }
                                 }
                             }
                         }
