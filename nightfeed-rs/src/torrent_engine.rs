@@ -395,6 +395,131 @@ fn classify_video_dimensions(width: u32, height: u32) -> Option<String> {
     }
 }
 
+/// Remove a staging `work_dir` reliably on Windows by retrying briefly while librqbit or
+/// Windows Defender finishes releasing file handles.
+fn remove_work_dir_with_retry(work_dir: &Path) {
+    if !work_dir.exists() {
+        return;
+    }
+    const BACKOFF_MS: &[u64] = &[150, 300, 500, 1000, 1500, 2000];
+    let mut last_err: Option<std::io::Error> = None;
+    for (attempt, &delay_ms) in std::iter::once(&0u64).chain(BACKOFF_MS.iter()).enumerate() {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        if !work_dir.exists() {
+            return;
+        }
+        match fs::remove_dir_all(work_dir) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if let Some(err) = last_err {
+        append_log(
+            "download",
+            &format!(
+                "Could not remove staging folder {} yet (will retry on next sweep): {}",
+                work_dir.display(),
+                err
+            ),
+        );
+    }
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(meta) = ent.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn normalize_dir_key(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// Sweep orphaned `nf-*` staging directories in `process_folder` (and the default temp staging
+/// dir) that do not belong to any active or persisted download. Never touches folders without
+/// the `nf-` prefix.
+pub fn cleanup_orphaned_work_dirs(
+    process_folder: &str,
+    protected_dirs: &[PathBuf],
+) -> (usize, u64) {
+    let protected: std::collections::HashSet<String> = protected_dirs
+        .iter()
+        .map(|p| normalize_dir_key(p))
+        .collect();
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let trimmed = process_folder.trim();
+    if !trimmed.is_empty() {
+        roots.push(PathBuf::from(trimmed));
+    }
+    let default_tmp = std::env::temp_dir().join("nightfeed-rs-downloads");
+    if !roots
+        .iter()
+        .any(|r| normalize_dir_key(r) == normalize_dir_key(&default_tmp))
+    {
+        roots.push(default_tmp);
+    }
+
+    let mut removed = 0usize;
+    let mut freed_bytes = 0u64;
+    for root in roots {
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let path = ent.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().starts_with("nf-") {
+                continue;
+            }
+            if protected.contains(&normalize_dir_key(&path)) {
+                continue;
+            }
+            let sz = dir_size_bytes(&path);
+            if fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+                freed_bytes = freed_bytes.saturating_add(sz);
+            }
+        }
+    }
+
+    if removed > 0 {
+        append_log(
+            "download",
+            &format!(
+                "Cleaned up {} orphaned staging folder(s) (freed {:.1} MB)",
+                removed,
+                freed_bytes as f64 / MIB_TO_BYTES
+            ),
+        );
+    }
+    (removed, freed_bytes)
+}
+
 /// Remove any older sibling video file replaced by `new_dest`:
 /// - Episodes: removes older sibling files for the same `SxxExx` (different extension/title).
 /// - Movies: allows multiple resolutions (e.g. `1080p` and `2160p`/4K) to coexist side-by-side,
@@ -728,6 +853,15 @@ impl TorrentEngine {
             .unwrap()
             .values()
             .map(|j| j.item.clone())
+            .collect()
+    }
+
+    pub fn active_work_dirs(&self) -> Vec<PathBuf> {
+        self.jobs
+            .lock()
+            .unwrap()
+            .values()
+            .map(|j| j.work_dir.clone())
             .collect()
     }
 
@@ -1110,12 +1244,22 @@ impl TorrentEngine {
     fn reject_and_try_next(&self, id: &str, reason: String) {
         let removed = self.jobs.lock().unwrap().remove(id);
         self.emit_snapshot();
-        if let Some(job) = removed {
+        if let Some(mut job) = removed {
+            // Release librqbit handle before deleting files on Windows.
+            job.handle = None;
             let mut tried = job.item.tried_info_hashes.clone();
             if !job.item.info_hash.is_empty() && !tried.contains(&job.item.info_hash) {
                 tried.push(job.item.info_hash.clone());
             }
-            let _ = fs::remove_dir_all(&job.work_dir);
+            let sess = self.session_state.lock().unwrap().session.clone();
+            let rq_id = job.rqbit_id;
+            let work_dir = job.work_dir.clone();
+            self.rt.spawn(async move {
+                if let (Some(s), Some(rid)) = (sess, rq_id) {
+                    let _ = s.delete(librqbit::api::TorrentIdOrHash::Id(rid), true).await;
+                }
+                let _ = tokio::task::spawn_blocking(move || remove_work_dir_with_retry(&work_dir)).await;
+            });
             let _ = self.ev_tx.send(EngineEvent::Rejected {
                 item: job.item,
                 reason,
@@ -1181,7 +1325,9 @@ impl TorrentEngine {
     pub fn cancel(&self, id: &str) {
         let removed = self.jobs.lock().unwrap().remove(id);
         self.emit_snapshot();
-        if let Some(job) = removed {
+        if let Some(mut job) = removed {
+            // Release ManagedTorrent handle before deleting so Windows releases open file handles.
+            job.handle = None;
             append_log(
                 "download",
                 &format!(
@@ -1198,7 +1344,7 @@ impl TorrentEngine {
                 if let (Some(s), Some(rid)) = (sess, rq_id) {
                     let _ = s.delete(librqbit::api::TorrentIdOrHash::Id(rid), true).await;
                 }
-                let _ = fs::remove_dir_all(&work_dir);
+                let _ = tokio::task::spawn_blocking(move || remove_work_dir_with_retry(&work_dir)).await;
             });
         }
     }
@@ -1359,6 +1505,8 @@ impl TorrentEngine {
                     let removed = jobs.lock().unwrap().remove(&id);
                     if let Some(mut job) = removed {
                         job.permit = None;
+                        // Drop ManagedTorrent handle before sess.delete so Windows releases all file handles.
+                        job.handle = None;
                         let sess_opt = session_state.lock().unwrap().session.clone();
                         let ev_tx_c = ev_tx.clone();
                         tokio::spawn(async move {
@@ -1367,7 +1515,8 @@ impl TorrentEngine {
                                     .delete(librqbit::api::TorrentIdOrHash::Id(rid), true)
                                     .await;
                             }
-                            let _ = fs::remove_dir_all(&job.work_dir);
+                            let wd = job.work_dir.clone();
+                            let _ = tokio::task::spawn_blocking(move || remove_work_dir_with_retry(&wd)).await;
                             if let Some(ref src_tor) = job.source_torrent_file {
                                 let _ = fs::remove_file(src_tor);
                             }
@@ -1404,9 +1553,10 @@ impl TorrentEngine {
                     let Some(mut job) = job else {
                         continue;
                     };
-                    // Drop the semaphore slot immediately so the next queued torrent can start
-                    // while this finished video is probed & moved on a blocking worker thread.
+                    // Drop the semaphore slot AND librqbit handle immediately so the next queued
+                    // torrent starts and Windows releases all open file handles before move/cleanup.
                     job.permit = None;
+                    job.handle = None;
                     let sess_opt = session_state.lock().unwrap().session.clone();
                     let ev_tx_c = ev_tx.clone();
                     tokio::spawn(async move {
@@ -1437,10 +1587,10 @@ impl TorrentEngine {
                                 .filter(|p| p.is_file())
                                 .or_else(|| find_largest_video_in(&job.work_dir));
                             let Some(src_path) = src else {
-                                let _ = fs::remove_dir_all(&job.work_dir);
-                            if let Some(ref src_tor) = job.source_torrent_file {
-                                let _ = fs::remove_file(src_tor);
-                            }
+                                remove_work_dir_with_retry(&job.work_dir);
+                                if let Some(ref src_tor) = job.source_torrent_file {
+                                    let _ = fs::remove_file(src_tor);
+                                }
                                 return FinalizeOutcome::Failed;
                             };
 
@@ -1460,7 +1610,7 @@ impl TorrentEngine {
                                             "download",
                                             &format!("Post-download reject: {} ({})", job.item.name, reason),
                                         );
-                                        let _ = fs::remove_dir_all(&job.work_dir);
+                                        remove_work_dir_with_retry(&job.work_dir);
                                         if let Some(ref src_tor) = job.source_torrent_file {
                                             let _ = fs::remove_file(src_tor);
                                         }
@@ -1490,7 +1640,7 @@ impl TorrentEngine {
                                             "download",
                                             &format!("Post-download reject: {} ({})", job.item.name, reason),
                                         );
-                                        let _ = fs::remove_dir_all(&job.work_dir);
+                                        remove_work_dir_with_retry(&job.work_dir);
                                         if let Some(ref src_tor) = job.source_torrent_file {
                                             let _ = fs::remove_file(src_tor);
                                         }
@@ -1531,7 +1681,7 @@ impl TorrentEngine {
                                 &dest,
                                 probed_res.as_deref(),
                             );
-                            let _ = fs::remove_dir_all(&job.work_dir);
+                            remove_work_dir_with_retry(&job.work_dir);
                             if let Some(ref src_tor) = job.source_torrent_file {
                                 let _ = fs::remove_file(src_tor);
                             }
@@ -1792,6 +1942,36 @@ mod unit_tests {
         assert!(p1080_mkv.exists());
         assert!(p2160.exists());
         assert!(legacy.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cleanup_orphaned_work_dirs_removes_stale_nf_dirs_and_protects_active_and_other_dirs() {
+        let tmp = std::env::temp_dir().join("nightfeed-rs-orphan-sweep-test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let orphan1 = tmp.join("nf-movie-12345");
+        let orphan2 = tmp.join("nf-68803-S1E1");
+        let active = tmp.join("nf-movie-99999-active");
+        let unrelated = tmp.join("MyOtherFolder");
+
+        for d in [&orphan1, &orphan2, &active, &unrelated] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("data.bin"), vec![0u8; 4096]).unwrap();
+        }
+
+        let (removed, freed) = cleanup_orphaned_work_dirs(
+            &tmp.to_string_lossy(),
+            &[active.clone()],
+        );
+        assert_eq!(removed, 2);
+        assert!(freed >= 8192);
+        assert!(!orphan1.exists());
+        assert!(!orphan2.exists());
+        assert!(active.exists(), "active download work_dir must be preserved");
+        assert!(unrelated.exists(), "non-nf-* folder must never be touched");
 
         let _ = fs::remove_dir_all(&tmp);
     }

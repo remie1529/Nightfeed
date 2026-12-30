@@ -190,6 +190,11 @@ enum BgEvent {
     FfmpegInstalled(Result<PathBuf, String>),
     PlexStatusLoaded(PlexStatus),
     PlexActionDone(Result<String, String>),
+    StagingCleaned {
+        removed: usize,
+        bytes_freed: u64,
+        quiet: bool,
+    },
 }
 
 /// Dedicated OS thread-pool handles created in `main.rs` so torrent peer I/O,
@@ -1709,6 +1714,26 @@ impl NightfeedApp {
                     }
                     Err(e) => self.set_toast(e, true),
                 },
+                BgEvent::StagingCleaned {
+                    removed,
+                    bytes_freed,
+                    quiet,
+                } => {
+                    if !quiet {
+                        if removed > 0 {
+                            self.set_toast(
+                                format!(
+                                    "Cleaned {} orphaned staging folder(s) (freed {})",
+                                    removed,
+                                    fmt_bytes(bytes_freed)
+                                ),
+                                false,
+                            );
+                        } else {
+                            self.set_toast("Staging folder is already clean", false);
+                        }
+                    }
+                }
             }
             ctx.request_repaint();
         }
@@ -2473,6 +2498,9 @@ impl NightfeedApp {
                     false,
                 );
             }
+            // Sweep any leftover `nf-*` staging folders from past sessions / crashes / Electron
+            // while strictly protecting every active or just-resumed download folder.
+            self.trigger_staging_cleanup(ctx, true);
         }
 
         // 1. One-time startup auto-hunt once app has settled (~15s) and VPN (if enabled) is up.
@@ -2498,6 +2526,7 @@ impl NightfeedApp {
             && self.last_scheduled_cycle.elapsed().as_secs() >= interval_min.saturating_mul(60)
         {
             self.last_scheduled_cycle = std::time::Instant::now();
+            self.trigger_staging_cleanup(ctx, true);
             if !self.refreshing_all && !self.hunting {
                 if !self.data.shows.is_empty() {
                     append_log(
@@ -2587,6 +2616,29 @@ impl NightfeedApp {
                 c.request_repaint();
             });
         }
+    }
+
+    fn trigger_staging_cleanup(&self, ctx: &egui::Context, quiet: bool) {
+        let process_folder = self.data.settings.process_folder.clone();
+        let mut protected = self.engine.active_work_dirs();
+        for d in &self.data.downloads {
+            let sp = d.save_path.trim();
+            if !sp.is_empty() {
+                protected.push(PathBuf::from(sp));
+            }
+        }
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let (removed, bytes_freed) =
+                crate::torrent_engine::cleanup_orphaned_work_dirs(&process_folder, &protected);
+            let _ = tx.send(BgEvent::StagingCleaned {
+                removed,
+                bytes_freed,
+                quiet,
+            });
+            c.request_repaint();
+        });
     }
 
     fn open_folder_scan_modal(&mut self, scope: ScanScope) {
@@ -9498,7 +9550,7 @@ impl NightfeedApp {
                                         None,
                                         |ui| {
                                             ui.horizontal(|ui| {
-                                                let w = (ui.available_width() - 116.0).max(160.0);
+                                                let w = (ui.available_width() - 216.0).max(160.0);
                                                 if ui
                                                     .add(input_singleline(
                                                         &mut self.data.settings.process_folder,
@@ -9517,6 +9569,13 @@ impl NightfeedApp {
                                                             dir.to_string_lossy().to_string();
                                                         self.settings_dirty = true;
                                                     }
+                                                }
+                                                if soft_btn(ui, "Clean now")
+                                                    .on_hover_text("Remove orphaned nf-* staging folders not used by any active download")
+                                                    .clicked()
+                                                {
+                                                    let ctx = ui.ctx().clone();
+                                                    self.trigger_staging_cleanup(&ctx, false);
                                                 }
                                             });
                                         },
