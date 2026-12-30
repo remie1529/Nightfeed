@@ -22,6 +22,7 @@ mod types;
 mod updater;
 mod vpn;
 mod web_portal;
+mod webclaw;
 
 use app::{AppRuntimes, NightfeedApp};
 use std::sync::Arc;

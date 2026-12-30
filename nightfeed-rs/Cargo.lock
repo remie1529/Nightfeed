@@ -3275,7 +3275,7 @@ dependencies = [
 
 [[package]]
 name = "nightfeed-rs"
-version = "3.0.1-beta.19"
+version = "3.0.1-beta.20"
 dependencies = [
  "anyhow",
  "axum",

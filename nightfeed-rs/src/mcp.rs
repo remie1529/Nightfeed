@@ -438,6 +438,9 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({ "name": "nightfeed_resolve_request", "description": "Approve or deny a pending request.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "action": { "type": "string", "enum": ["approved", "denied"] } }, "required": ["id", "action"] } }),
         json!({ "name": "nightfeed_refresh_show", "description": "Refresh TVMaze metadata & local file statuses for one show.", "inputSchema": { "type": "object", "properties": { "mazeId": { "type": "number" } }, "required": ["mazeId"] } }),
         json!({ "name": "nightfeed_refresh_movie", "description": "Refresh IMDb metadata & local file status for one movie.", "inputSchema": { "type": "object", "properties": { "id": { "type": "number" } }, "required": ["id"] } }),
+        json!({ "name": "webclaw_scrape", "description": "Scrape a web page into clean markdown, json, text, llm, or html using the optional installed Webclaw CLI.", "inputSchema": { "type": "object", "properties": { "url": { "type": "string" }, "format": { "type": "string", "enum": ["markdown", "json", "text", "llm", "html"] }, "onlyMainContent": { "type": "boolean" } }, "required": ["url"] } }),
+        json!({ "name": "webclaw_select", "description": "Extract elements from a web page using CSS selectors (and optional field map) via the optional installed Webclaw CLI.", "inputSchema": { "type": "object", "properties": { "url": { "type": "string" }, "selector": { "type": "string" }, "fields": { "type": "object", "additionalProperties": { "type": "string" } } }, "required": ["url", "selector"] } }),
+        json!({ "name": "webclaw_tables", "description": "Extract structured HTML data tables as JSON via the optional installed Webclaw CLI.", "inputSchema": { "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"] } }),
     ]
 }
 
@@ -848,6 +851,58 @@ async fn run_tool(mgr: &McpManager, name: &str, args: &Value) -> Result<Value, S
             let _ = mgr.ev_tx.send(McpEvent::RefreshMovie { movie_id });
             Ok(json!({ "ok": true, "id": movie_id }))
         }
+        "webclaw_scrape" => {
+            let url = arg_str(args, "url")?;
+            let fmt = args
+                .get("format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("markdown");
+            let only_main = args
+                .get("onlyMainContent")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let wc_path = mgr.shared.read().unwrap().settings.webclaw_path.clone();
+            let bin = crate::webclaw::detect_webclaw(&wc_path).ok_or_else(|| {
+                "Webclaw is not installed. Install it in Nightfeed Settings -> Sources.".to_string()
+            })?;
+            let content = crate::webclaw::scrape_page(&bin, &url, fmt, only_main, 25)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true, "url": url, "format": fmt, "content": content }))
+        }
+        "webclaw_select" => {
+            let url = arg_str(args, "url")?;
+            let selector = arg_str(args, "selector")?;
+            let mut fields = Vec::new();
+            if let Some(obj) = args.get("fields").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        fields.push((k.clone(), s.to_string()));
+                    }
+                }
+            }
+            let wc_path = mgr.shared.read().unwrap().settings.webclaw_path.clone();
+            let bin = crate::webclaw::detect_webclaw(&wc_path).ok_or_else(|| {
+                "Webclaw is not installed. Install it in Nightfeed Settings -> Sources.".to_string()
+            })?;
+            let raw = crate::webclaw::select_css(&bin, &url, &selector, &fields, 25)
+                .await
+                .map_err(|e| e.to_string())?;
+            let parsed = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| Value::String(raw));
+            Ok(json!({ "ok": true, "url": url, "selector": selector, "matches": parsed }))
+        }
+        "webclaw_tables" => {
+            let url = arg_str(args, "url")?;
+            let wc_path = mgr.shared.read().unwrap().settings.webclaw_path.clone();
+            let bin = crate::webclaw::detect_webclaw(&wc_path).ok_or_else(|| {
+                "Webclaw is not installed. Install it in Nightfeed Settings -> Sources.".to_string()
+            })?;
+            let raw = crate::webclaw::extract_tables(&bin, &url, 25)
+                .await
+                .map_err(|e| e.to_string())?;
+            let parsed = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| Value::String(raw));
+            Ok(json!({ "ok": true, "url": url, "tables": parsed }))
+        }
         _ => Err(format!("Unknown tool {}", name)),
     }
 }
@@ -869,8 +924,11 @@ mod tests {
     #[test]
     fn lists_all_core_mcp_tools() {
         let defs = tool_definitions();
-        assert!(defs.len() >= 20);
+        assert!(defs.len() >= 25);
         assert!(defs.iter().any(|t| t["name"] == "nightfeed_status"));
         assert!(defs.iter().any(|t| t["name"] == "nightfeed_download_movie"));
+        assert!(defs.iter().any(|t| t["name"] == "webclaw_scrape"));
+        assert!(defs.iter().any(|t| t["name"] == "webclaw_select"));
+        assert!(defs.iter().any(|t| t["name"] == "webclaw_tables"));
     }
 }

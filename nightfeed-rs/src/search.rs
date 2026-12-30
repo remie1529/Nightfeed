@@ -1032,15 +1032,31 @@ async fn search_rss_feed(
     url: String,
     source: &'static str,
     category_filter: Option<&'static str>,
+    webclaw_bin: Option<std::path::PathBuf>,
 ) -> Result<Vec<SearchResult>> {
-    let xml = client
-        .get(&url)
-        .header("Accept", "application/rss+xml, application/xml, text/xml, */*")
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
+    let direct = async {
+        let xml = client
+            .get(&url)
+            .header("Accept", "application/rss+xml, application/xml, text/xml, */*")
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        Ok::<String, anyhow::Error>(xml)
+    }
+    .await;
+
+    let xml = match direct {
+        Ok(x) => x,
+        Err(err) => {
+            if let Some(bin) = webclaw_bin {
+                crate::webclaw::fetch_raw_html(&bin, &url, 15).await?
+            } else {
+                return Err(err);
+            }
+        }
+    };
     Ok(parse_rss_feed_xml(&xml, source, category_filter))
 }
 
@@ -1233,7 +1249,11 @@ fn parse_tpb_mirror_html(html: &str) -> Vec<SearchResult> {
     out
 }
 
-async fn search_tpbmirror(client: reqwest::Client, query: String) -> Result<Vec<SearchResult>> {
+async fn search_tpbmirror(
+    client: reqwest::Client,
+    query: String,
+    webclaw_bin: Option<std::path::PathBuf>,
+) -> Result<Vec<SearchResult>> {
     let enc = urlencoding::encode(&query);
     let paths = [
         format!("https://pirateproxy.live/search/{}/1/99/0", enc),
@@ -1249,8 +1269,131 @@ async fn search_tpbmirror(client: reqwest::Client, query: String) -> Result<Vec<
                 }
             }
         }
+        if let Some(ref bin) = webclaw_bin {
+            if let Ok(html) = crate::webclaw::fetch_raw_html(bin, url, 15).await {
+                if html.to_ascii_lowercase().contains("magnet:?") {
+                    return Ok(parse_tpb_mirror_html(&html));
+                }
+            }
+        }
     }
     Ok(Vec::new())
+}
+
+fn parse_uindex_html(html: &str) -> Vec<SearchResult> {
+    static RE_ROW: OnceLock<Regex> = OnceLock::new();
+    static RE_MAG: OnceLock<Regex> = OnceLock::new();
+    static RE_DETAIL_TITLE: OnceLock<Regex> = OnceLock::new();
+    static RE_DN: OnceLock<Regex> = OnceLock::new();
+    static RE_TD: OnceLock<Regex> = OnceLock::new();
+    static RE_SIZE: OnceLock<Regex> = OnceLock::new();
+    static RE_ISO: OnceLock<Regex> = OnceLock::new();
+
+    let re_row = RE_ROW.get_or_init(|| Regex::new(r"(?is)<tr[^>]*>([\s\S]*?)</tr>").unwrap());
+    let re_mag = RE_MAG.get_or_init(|| Regex::new(r#"(?i)href=["'](magnet:\?[^"']+)["']"#).unwrap());
+    let re_detail = RE_DETAIL_TITLE
+        .get_or_init(|| Regex::new(r#"(?is)href=["'][^"']*details\.php\?[^"']*["'][^>]*>([\s\S]*?)</a>"#).unwrap());
+    let re_dn = RE_DN.get_or_init(|| Regex::new(r"(?i)[?&]dn=([^&]+)").unwrap());
+    let re_td = RE_TD.get_or_init(|| Regex::new(r"(?is)<td[^>]*>([\s\S]*?)</td>").unwrap());
+    let re_size =
+        RE_SIZE.get_or_init(|| Regex::new(r"(?i)(\d+(?:\.\d+)?\s*(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB))").unwrap());
+    let re_iso = RE_ISO.get_or_init(|| Regex::new(r"\b(20\d{2}-\d{2}-\d{2})\b").unwrap());
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for cap in re_row.captures_iter(html) {
+        let row = &cap[1];
+        let Some(mag_cap) = re_mag.captures(row) else {
+            continue;
+        };
+        let magnet = decode_html_entities_basic(&mag_cap[1]);
+        let hash = extract_info_hash(&magnet);
+        if hash.is_empty() || !seen.insert(hash.clone()) {
+            continue;
+        }
+        let title = re_detail
+            .captures(row)
+            .map(|c| strip_html_tags(&c[1]))
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                re_dn
+                    .captures(&magnet)
+                    .and_then(|c| urlencoding::decode(&c[1]).ok().map(|s| s.into_owned()))
+                    .map(|s| s.replace('+', " "))
+            })
+            .unwrap_or_default();
+        if title.trim().is_empty() {
+            continue;
+        }
+        let tds: Vec<String> = re_td
+            .captures_iter(row)
+            .map(|c| strip_html_tags(&c[1]))
+            .collect();
+        let mut size = 0u64;
+        let mut published_at: Option<i64> = None;
+        for td in &tds {
+            if size == 0 {
+                if let Some(sc) = re_size.captures(td) {
+                    size = parse_size_to_bytes(&sc[1]);
+                }
+            }
+            if published_at.is_none() {
+                if let Some(dc) = re_iso.captures(td) {
+                    published_at = parse_date_str(&dc[1]);
+                }
+            }
+        }
+        // Seeders & leechers are typically the last two pure numeric columns (allowing comma separators)
+        let nums: Vec<u64> = tds
+            .iter()
+            .filter_map(|td| {
+                let cleaned = td.trim().replace(',', "");
+                if !cleaned.is_empty() && cleaned.chars().all(|c| c.is_ascii_digit()) {
+                    cleaned.parse::<u64>().ok()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let (seeders, leechers) = if nums.len() >= 2 {
+            (nums[nums.len() - 2], nums[nums.len() - 1])
+        } else if nums.len() == 1 {
+            (nums[0], 0)
+        } else {
+            (0, 0)
+        };
+        out.push(SearchResult {
+            title: title.trim().to_string(),
+            magnet: if magnet.starts_with("magnet:") {
+                magnet
+            } else {
+                build_magnet(&hash, title.trim())
+            },
+            size,
+            seeders,
+            leechers,
+            source: "uindex".into(),
+            resolution: detect_resolution(title.trim()),
+            info_hash: hash,
+            published_at,
+        });
+    }
+    out
+}
+
+async fn search_uindex(
+    webclaw_bin: std::path::PathBuf,
+    query: String,
+    is_movie: bool,
+) -> Result<Vec<SearchResult>> {
+    let cat = if is_movie { "1" } else { "2" };
+    let url = format!(
+        "https://uindex.org/search.php?search={}&c={}&sort=seeders&order=DESC",
+        urlencoding::encode(&query),
+        cat
+    );
+    let html = crate::webclaw::fetch_raw_html(&webclaw_bin, &url, 20).await?;
+    Ok(parse_uindex_html(&html))
 }
 
 async fn search_animetosho(client: reqwest::Client, query: String) -> Result<Vec<SearchResult>> {
@@ -1465,6 +1608,7 @@ async fn run_parallel_indexers(
         return Vec::new();
     };
     let src = &settings.torrent_sources;
+    let webclaw_bin = crate::webclaw::detect_webclaw(&settings.webclaw_path);
     let mut set: JoinSet<Result<Vec<SearchResult>>> = JoinSet::new();
     let enc = urlencoding::encode(query).into_owned();
 
@@ -1472,7 +1616,16 @@ async fn run_parallel_indexers(
         set.spawn(search_apibay(client.clone(), query.to_string()));
     }
     if src.tpbmirror {
-        set.spawn(search_tpbmirror(client.clone(), query.to_string()));
+        set.spawn(search_tpbmirror(
+            client.clone(),
+            query.to_string(),
+            webclaw_bin.clone(),
+        ));
+    }
+    if src.uindex {
+        if let Some(bin) = webclaw_bin.clone() {
+            set.spawn(search_uindex(bin, query.to_string(), is_movie));
+        }
     }
     if src.knaben {
         set.spawn(search_knaben(client.clone(), query.to_string()));
@@ -1511,53 +1664,113 @@ async fn run_parallel_indexers(
     if src.torrentz {
         let u = format!("https://torrentz.cc/feed?q={}", enc);
         let tz_cat = if is_movie { "movies" } else { "tv" };
-        set.spawn(search_rss_feed(client.clone(), u, "torrentz", Some(tz_cat)));
+        set.spawn(search_rss_feed(
+            client.clone(),
+            u,
+            "torrentz",
+            Some(tz_cat),
+            webclaw_bin.clone(),
+        ));
     }
     if src.therarbg {
         set.spawn(search_therarbg(client.clone(), query.to_string()));
     }
     if src.torrentdownloads {
         let u = format!("https://www.torrentdownloads.pro/rss.xml?type=search&search={}", enc);
-        set.spawn(search_rss_feed(client.clone(), u, "torrentdownloads", None));
+        set.spawn(search_rss_feed(
+            client.clone(),
+            u,
+            "torrentdownloads",
+            None,
+            webclaw_bin.clone(),
+        ));
     }
     if src.torrentdownload {
         let u = format!("https://www.torrentdownload.info/feed?q={}", enc);
-        set.spawn(search_rss_feed(client.clone(), u, "torrentdownload", None));
+        set.spawn(search_rss_feed(
+            client.clone(),
+            u,
+            "torrentdownload",
+            None,
+            webclaw_bin.clone(),
+        ));
     }
     if src.limetorrents {
         let u = format!("https://www.limetorrents.lol/searchrss/{}/", enc);
-        set.spawn(search_rss_feed(client.clone(), u, "limetorrents", None));
+        set.spawn(search_rss_feed(
+            client.clone(),
+            u,
+            "limetorrents",
+            None,
+            webclaw_bin.clone(),
+        ));
     }
     // Anime indexers
     if src.nyaa {
         let u = format!("https://nyaa.si/?page=rss&q={}&c=1_0&f=0", enc);
-        set.spawn(search_rss_feed(client.clone(), u, "nyaa", None));
+        set.spawn(search_rss_feed(
+            client.clone(),
+            u,
+            "nyaa",
+            None,
+            webclaw_bin.clone(),
+        ));
     }
     if src.sukebei {
         let u = format!("https://sukebei.nyaa.si/?page=rss&q={}&c=0_0&f=0", enc);
-        set.spawn(search_rss_feed(client.clone(), u, "sukebei", None));
+        set.spawn(search_rss_feed(
+            client.clone(),
+            u,
+            "sukebei",
+            None,
+            webclaw_bin.clone(),
+        ));
     }
     if src.animetosho {
         set.spawn(search_animetosho(client.clone(), query.to_string()));
     }
     if src.tokyotosho {
         let u = format!("https://www.tokyotosho.info/rss.php?terms={}", enc);
-        set.spawn(search_rss_feed(client.clone(), u, "tokyotosho", None));
+        set.spawn(search_rss_feed(
+            client.clone(),
+            u,
+            "tokyotosho",
+            None,
+            webclaw_bin.clone(),
+        ));
     }
     if src.bangumi {
         set.spawn(search_bangumi(client.clone(), query.to_string()));
     }
     if src.mikan {
         let u = format!("https://mikanani.me/RSS/Search?searchstr={}", enc);
-        set.spawn(search_rss_feed(client.clone(), u, "mikan", None));
+        set.spawn(search_rss_feed(
+            client.clone(),
+            u,
+            "mikan",
+            None,
+            webclaw_bin.clone(),
+        ));
     }
     if src.dmhy {
         let u = format!("https://share.dmhy.org/topics/rss/rss.xml?keyword={}", enc);
-        set.spawn(search_rss_feed(client.clone(), u, "dmhy", None));
+        set.spawn(search_rss_feed(
+            client.clone(),
+            u,
+            "dmhy",
+            None,
+            webclaw_bin.clone(),
+        ));
     }
     if src.acgnx {
         let u = format!("https://share.acgnx.se/rss.xml?keyword={}", enc);
-        set.spawn(search_rss_feed(client.clone(), u, "acgnx", None));
+        set.spawn(search_rss_feed(
+            client.clone(),
+            u,
+            "acgnx",
+            None,
+            webclaw_bin.clone(),
+        ));
     }
     if src.subsplease {
         set.spawn(search_subsplease(client.clone(), query.to_string()));
@@ -1778,5 +1991,26 @@ mod tests {
         assert_eq!(tpb[0].seeders, 88);
         assert_eq!(tpb[0].leechers, 12);
         assert!(tpb[0].size > 2_000_000_000);
+
+        let uindex_html = r#"
+        <tr>
+          <td>Movies</td>
+          <td>
+            <a href="magnet:?xt=urn:btih:11223344556677889900aabbccddeeff00112233&amp;dn=Test.Movie">M</a>
+            <a href="/details.php?id=9988">The.Test.Movie.2026.2160p.WEB-DL</a>
+            <span>2026-12-30</span>
+          </td>
+          <td>18.4 GB</td>
+          <td>1,240</td>
+          <td>53</td>
+        </tr>"#;
+        let ui_res = parse_uindex_html(uindex_html);
+        assert_eq!(ui_res.len(), 1);
+        assert_eq!(ui_res[0].source, "uindex");
+        assert_eq!(ui_res[0].title, "The.Test.Movie.2026.2160p.WEB-DL");
+        assert_eq!(ui_res[0].seeders, 1240);
+        assert_eq!(ui_res[0].leechers, 53);
+        assert_eq!(ui_res[0].resolution.as_deref(), Some("2160p"));
+        assert!(ui_res[0].published_at.is_some());
     }
 }

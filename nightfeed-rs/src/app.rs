@@ -23,7 +23,7 @@ use crate::telegram::{self, TelegramEvent, TelegramManager};
 use crate::theme::{
     badge, badge_colors, card, danger_btn, divider, draw_nav_icon, field_label, filter_pill,
     font_bold, font_semibold, ghost_btn, hero_backdrop_shape, humanize_addon_key, indexer_card,
-    input_singleline, num_edit_i32, num_edit_u16, num_edit_u32, num_edit_u64, num_edit_u8,
+    indexer_card_locked, input_singleline, num_edit_i32, num_edit_u16, num_edit_u32, num_edit_u64, num_edit_u8,
     num_edit_usize, paint_rounded_image, paint_vertical_gradient, primary_btn, section_card,
     setting_row, setting_toggle_row, settings_nav_item, slim_progress, small_ghost_btn,
     small_primary_btn, small_soft_btn, soft_btn, subtab_pill, text_bold, text_dim, text_mono,
@@ -41,6 +41,7 @@ use crate::types::{
 use crate::updater::{self, UpdateCheckResult};
 use crate::vpn::{self, OpenVpnReleaseInfo, OpenVpnUpdateCheck, VpnManager};
 use crate::web_portal::{self, PortalEvent, WebPortalManager};
+use crate::webclaw;
 use chrono::{Datelike, Duration, Local, Utc};
 use egui::{Align, Color32, Frame, Layout, RichText, Rounding, ScrollArea, Shadow, Stroke, Ui, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -195,6 +196,12 @@ enum BgEvent {
         bytes_freed: u64,
         quiet: bool,
     },
+    WebclawDetected {
+        path: Option<PathBuf>,
+        version: Option<String>,
+    },
+    WebclawDownloadProgress(u8),
+    WebclawInstalled(Result<PathBuf, String>),
 }
 
 /// Dedicated OS thread-pool handles created in `main.rs` so torrent peer I/O,
@@ -349,6 +356,13 @@ pub struct NightfeedApp {
     ffmpeg_progress: Option<u8>,
     last_livetv_auto_refresh: std::time::Instant,
     startup_livetv_checked: bool,
+
+    // Optional Webclaw sidecar state (0xMassi/webclaw)
+    webclaw_detected_path: Option<PathBuf>,
+    webclaw_version: Option<String>,
+    webclaw_checked_once: bool,
+    webclaw_downloading: bool,
+    webclaw_progress: Option<u8>,
 
     // Telegram daily briefing scheduler
     last_briefing_check: std::time::Instant,
@@ -674,6 +688,11 @@ impl NightfeedApp {
             ffmpeg_progress: None,
             last_livetv_auto_refresh: std::time::Instant::now(),
             startup_livetv_checked: false,
+            webclaw_detected_path: None,
+            webclaw_version: None,
+            webclaw_checked_once: false,
+            webclaw_downloading: false,
+            webclaw_progress: None,
             last_briefing_check: std::time::Instant::now(),
             startup_briefing_checked: false,
             plex_status: PlexStatus::default(),
@@ -1731,6 +1750,32 @@ impl NightfeedApp {
                             );
                         } else {
                             self.set_toast("Staging folder is already clean", false);
+                        }
+                    }
+                }
+                BgEvent::WebclawDetected { path, version } => {
+                    self.webclaw_detected_path = path;
+                    self.webclaw_version = version;
+                }
+                BgEvent::WebclawDownloadProgress(pct) => {
+                    self.webclaw_progress = Some(pct);
+                }
+                BgEvent::WebclawInstalled(res) => {
+                    self.webclaw_downloading = false;
+                    self.webclaw_progress = None;
+                    match res {
+                        Ok(path) => {
+                            self.data.settings.webclaw_path = path.to_string_lossy().to_string();
+                            self.webclaw_detected_path = Some(path.clone());
+                            self.persist();
+                            self.detect_webclaw_async(ctx);
+                            self.set_toast(
+                                format!("Webclaw installed ({})", path.display()),
+                                false,
+                            );
+                        }
+                        Err(e) => {
+                            self.set_toast(format!("Webclaw install failed: {}", e), true);
                         }
                     }
                 }
@@ -2837,6 +2882,41 @@ impl NightfeedApp {
             .await
             .map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::FfmpegInstalled(res));
+            c.request_repaint();
+        });
+    }
+
+    fn detect_webclaw_async(&mut self, ctx: &egui::Context) {
+        self.webclaw_checked_once = true;
+        let custom = self.data.settings.webclaw_path.clone();
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let path = webclaw::detect_webclaw(&custom);
+            let version = path.as_deref().and_then(webclaw::probe_webclaw_version);
+            let _ = tx.send(BgEvent::WebclawDetected { path, version });
+            c.request_repaint();
+        });
+    }
+
+    fn start_webclaw_download(&mut self, ctx: &egui::Context) {
+        if self.webclaw_downloading {
+            return;
+        }
+        self.webclaw_downloading = true;
+        self.webclaw_progress = Some(0);
+        let tx = self.bg_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let tx_p = tx.clone();
+            let c_p = c.clone();
+            let res = webclaw::download_and_install_webclaw(move |pct| {
+                let _ = tx_p.send(BgEvent::WebclawDownloadProgress(pct));
+                c_p.request_repaint();
+            })
+            .await
+            .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::WebclawInstalled(res));
             c.request_repaint();
         });
     }
@@ -9894,6 +9974,78 @@ impl NightfeedApp {
                                 // 4. TORRENT INDEXERS (All 24 Electron General + Anime cards!)
                                 // ---------------------------------------------------
                                 SettingsSection::Indexers => {
+                                    if !self.webclaw_checked_once {
+                                        let ctx = ui.ctx().clone();
+                                        self.detect_webclaw_async(&ctx);
+                                    }
+                                    let webclaw_ready = self.webclaw_detected_path.is_some();
+                                    let wc_badge_lbl = if webclaw_ready {
+                                        match self.webclaw_version.as_deref() {
+                                            Some(v) => format!("Installed v{}", v),
+                                            None => "Installed".into(),
+                                        }
+                                    } else {
+                                        "Not installed".into()
+                                    };
+                                    let wc_badge_tone = if webclaw_ready { "ok" } else { "muted" };
+
+                                    section_card(
+                                        ui,
+                                        "Webclaw (Optional TLS-Fingerprinted Fetcher)",
+                                        Some("External CLI from 0xMassi/webclaw (AGPL-3.0). Unlocks UIndex, adds Chrome TLS-profile fallback for HTML/RSS indexers & IMDb, and enables MCP webclaw_* tools. (Note: interactive CAPTCHAs/Turnstile challenges are not bypassed.)"),
+                                        Some((&wc_badge_lbl, wc_badge_tone)),
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                let w = (ui.available_width() - 335.0).max(160.0);
+                                                if ui
+                                                    .add(input_singleline(
+                                                        &mut self.data.settings.webclaw_path,
+                                                        "Auto-detect (%APPDATA%\\Nightfeed\\webclaw\\webclaw.exe)",
+                                                        w,
+                                                    ))
+                                                    .changed()
+                                                {
+                                                    self.settings_dirty = true;
+                                                }
+                                                if soft_btn(ui, "Browse…").clicked() {
+                                                    if let Some(p) = rfd::FileDialog::new()
+                                                        .add_filter("Webclaw executable", &["exe"])
+                                                        .pick_file()
+                                                    {
+                                                        self.data.settings.webclaw_path =
+                                                            p.to_string_lossy().to_string();
+                                                        self.settings_dirty = true;
+                                                        let ctx = ui.ctx().clone();
+                                                        self.detect_webclaw_async(&ctx);
+                                                    }
+                                                }
+                                                if soft_btn(ui, "Re-detect").clicked() {
+                                                    let ctx = ui.ctx().clone();
+                                                    self.detect_webclaw_async(&ctx);
+                                                }
+                                                if self.webclaw_downloading {
+                                                    ui.label(text_dim(
+                                                        format!(
+                                                            "Installing {}%…",
+                                                            self.webclaw_progress.unwrap_or(0)
+                                                        ),
+                                                        12.0,
+                                                    ));
+                                                } else {
+                                                    let btn_txt = if webclaw_ready {
+                                                        "Reinstall Webclaw"
+                                                    } else {
+                                                        "Download & Install Webclaw"
+                                                    };
+                                                    if primary_btn(ui, btn_txt).clicked() {
+                                                        let ctx = ui.ctx().clone();
+                                                        self.start_webclaw_download(&ctx);
+                                                    }
+                                                }
+                                            });
+                                        },
+                                    );
+
                                     let enabled_cnt = {
                                         let src = &self.data.settings.torrent_sources;
                                         [
@@ -9901,9 +10053,9 @@ impl NightfeedApp {
                                             src.torrentz, src.torrentscsv, src.eztv, src.yts,
                                             src.therarbg, src.torrentdownloads, src.solidtorrents,
                                             src.torrentdownload, src.tpbmirror, src.limetorrents,
-                                            src.jackett, src.nyaa, src.tokyotosho, src.animetosho,
-                                            src.bangumi, src.mikan, src.dmhy, src.acgnx,
-                                            src.subsplease, src.sukebei,
+                                            src.jackett, src.uindex && webclaw_ready, src.nyaa,
+                                            src.tokyotosho, src.animetosho, src.bangumi, src.mikan,
+                                            src.dmhy, src.acgnx, src.subsplease, src.sukebei,
                                         ]
                                         .into_iter()
                                         .filter(|b| *b)
@@ -9917,36 +10069,51 @@ impl NightfeedApp {
                                         Some("Queried in parallel, merged by infohash, and ranked by preferred resolution first, then seeders."),
                                         Some((&cnt_lbl, "gold")),
                                         |ui| {
-                                            let gen_rows: [(&str, &str, bool); 15] = {
+                                            let gen_rows: [(&str, &str, bool, bool); 16] = {
                                                 let src = &self.data.settings.torrent_sources;
                                                 [
-                                                    ("Apibay", "Pirate Bay JSON API", src.apibay),
-                                                    ("Knaben", "Meta-search JSON API", src.knaben),
-                                                    ("YourBittorrent", "Public search JSON", src.yourbittorrent),
-                                                    ("TorrentFunk", "Public search JSON", src.torrentfunk),
-                                                    ("Torrentz", "Search RSS with info hashes", src.torrentz),
-                                                    ("Torrents.csv", "Open dump search API", src.torrentscsv),
-                                                    ("EZTV", "TV releases via IMDb ID", src.eztv),
-                                                    ("YTS", "YIFY Movies JSON API", src.yts),
-                                                    ("TheRarBG", "Public JSON + TGX mirrors", src.therarbg),
-                                                    ("TorrentDownloads", "Public search RSS", src.torrentdownloads),
-                                                    ("SolidTorrents", "BitSearch JSON API", src.solidtorrents),
-                                                    ("TorrentDownload.info", "Public search RSS", src.torrentdownload),
-                                                    ("TPB Mirror", "Pirate Bay HTML mirrors", src.tpbmirror),
-                                                    ("LimeTorrents", "Public RSS + magnets", src.limetorrents),
-                                                    ("Jackett", "Self-hosted Torznab (optional)", src.jackett),
+                                                    ("Apibay", "Pirate Bay JSON API", src.apibay, false),
+                                                    ("Knaben", "Meta-search JSON API", src.knaben, false),
+                                                    ("YourBittorrent", "Public search JSON", src.yourbittorrent, false),
+                                                    ("TorrentFunk", "Public search JSON", src.torrentfunk, false),
+                                                    ("Torrentz", "Search RSS with info hashes", src.torrentz, false),
+                                                    ("Torrents.csv", "Open dump search API", src.torrentscsv, false),
+                                                    ("EZTV", "TV releases via IMDb ID", src.eztv, false),
+                                                    ("YTS", "YIFY Movies JSON API", src.yts, false),
+                                                    ("TheRarBG", "Public JSON + TGX mirrors", src.therarbg, false),
+                                                    ("TorrentDownloads", "Public search RSS", src.torrentdownloads, false),
+                                                    ("SolidTorrents", "BitSearch JSON API", src.solidtorrents, false),
+                                                    ("TorrentDownload.info", "Public search RSS", src.torrentdownload, false),
+                                                    ("TPB Mirror", "Pirate Bay HTML mirrors", src.tpbmirror, false),
+                                                    ("LimeTorrents", "Public RSS + magnets", src.limetorrents, false),
+                                                    ("UIndex", "uindex.org via Webclaw", src.uindex && webclaw_ready, true),
+                                                    ("Jackett", "Self-hosted Torznab (optional)", src.jackett, false),
                                                 ]
                                             };
                                             let mut toggled: Option<usize> = None;
                                             for pair in (0..gen_rows.len()).step_by(2) {
                                                 ui.columns(2, |cols| {
-                                                    let (l0, h0, mut v0) = gen_rows[pair];
-                                                    if indexer_card(&mut cols[0], &mut v0, l0, h0) {
+                                                    let (l0, h0, mut v0, req_wc0) = gen_rows[pair];
+                                                    if req_wc0 && !webclaw_ready {
+                                                        indexer_card_locked(
+                                                            &mut cols[0],
+                                                            l0,
+                                                            h0,
+                                                            "Install Webclaw above to enable UIndex (uindex.org)",
+                                                        );
+                                                    } else if indexer_card(&mut cols[0], &mut v0, l0, h0) {
                                                         toggled = Some(pair);
                                                     }
                                                     if pair + 1 < gen_rows.len() {
-                                                        let (l1, h1, mut v1) = gen_rows[pair + 1];
-                                                        if indexer_card(&mut cols[1], &mut v1, l1, h1) {
+                                                        let (l1, h1, mut v1, req_wc1) = gen_rows[pair + 1];
+                                                        if req_wc1 && !webclaw_ready {
+                                                            indexer_card_locked(
+                                                                &mut cols[1],
+                                                                l1,
+                                                                h1,
+                                                                "Install Webclaw above to enable UIndex (uindex.org)",
+                                                            );
+                                                        } else if indexer_card(&mut cols[1], &mut v1, l1, h1) {
                                                             toggled = Some(pair + 1);
                                                         }
                                                     }
@@ -9970,7 +10137,8 @@ impl NightfeedApp {
                                                     11 => s.torrentdownload = !s.torrentdownload,
                                                     12 => s.tpbmirror = !s.tpbmirror,
                                                     13 => s.limetorrents = !s.limetorrents,
-                                                    14 => s.jackett = !s.jackett,
+                                                    14 => s.uindex = !s.uindex,
+                                                    15 => s.jackett = !s.jackett,
                                                     _ => {}
                                                 }
                                                 self.settings_dirty = true;
