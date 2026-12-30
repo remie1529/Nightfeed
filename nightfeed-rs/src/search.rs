@@ -862,31 +862,72 @@ async fn search_solidtorrents(client: reqwest::Client, query: String) -> Result<
     Ok(out)
 }
 
-async fn search_nyaa_rss(
-    client: reqwest::Client,
-    url: String,
-    source: &'static str,
-) -> Result<Vec<SearchResult>> {
-    let xml = client.get(&url).send().await?.error_for_status()?.text().await?;
+fn decode_html_entities_basic(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn strip_html_tags(s: &str) -> String {
+    static RE_TAGS: OnceLock<Regex> = OnceLock::new();
+    let re = RE_TAGS.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
+    decode_html_entities_basic(&re.replace_all(s, " "))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_rss_feed_xml(xml: &str, source: &'static str, category_filter: Option<&str>) -> Vec<SearchResult> {
     static RE_ITEM: OnceLock<Regex> = OnceLock::new();
     static RE_TITLE: OnceLock<Regex> = OnceLock::new();
-    static RE_HASH: OnceLock<Regex> = OnceLock::new();
-    static RE_SIZE: OnceLock<Regex> = OnceLock::new();
-    static RE_SEEDS: OnceLock<Regex> = OnceLock::new();
-    static RE_LEECH: OnceLock<Regex> = OnceLock::new();
+    static RE_CAT: OnceLock<Regex> = OnceLock::new();
+    static RE_HASH_TAG: OnceLock<Regex> = OnceLock::new();
+    static RE_HASH_DESC: OnceLock<Regex> = OnceLock::new();
+    static RE_HASH_URL: OnceLock<Regex> = OnceLock::new();
+    static RE_SIZE_TAG: OnceLock<Regex> = OnceLock::new();
+    static RE_SIZE_DESC: OnceLock<Regex> = OnceLock::new();
+    static RE_SEEDS_TAG: OnceLock<Regex> = OnceLock::new();
+    static RE_SEEDS_DESC: OnceLock<Regex> = OnceLock::new();
+    static RE_LEECH_TAG: OnceLock<Regex> = OnceLock::new();
+    static RE_LEECH_DESC: OnceLock<Regex> = OnceLock::new();
     static RE_MAG: OnceLock<Regex> = OnceLock::new();
     static RE_PUB: OnceLock<Regex> = OnceLock::new();
 
     let mut out = Vec::new();
     for cap in RE_ITEM
         .get_or_init(|| Regex::new(r"(?is)<item\b[^>]*>([\s\S]*?)</item>").unwrap())
-        .captures_iter(&xml)
+        .captures_iter(xml)
     {
         let body = &cap[1];
+        if let Some(want_cat) = category_filter {
+            if let Some(c) = RE_CAT
+                .get_or_init(|| {
+                    Regex::new(r"(?is)<category>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</category>")
+                        .unwrap()
+                })
+                .captures(body)
+            {
+                let cat = c[1].trim().to_ascii_lowercase();
+                if !cat.is_empty() {
+                    if want_cat == "movies" && cat != "movies" {
+                        continue;
+                    }
+                    if want_cat == "tv" && cat != "tv" && cat != "television" && cat != "anime" {
+                        continue;
+                    }
+                }
+            }
+        }
         let title = RE_TITLE
-            .get_or_init(|| Regex::new(r"(?is)<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>").unwrap())
+            .get_or_init(|| {
+                Regex::new(r"(?is)<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>").unwrap()
+            })
             .captures(body)
-            .map(|c| c[1].trim().to_string())
+            .map(|c| decode_html_entities_basic(c[1].trim()))
             .unwrap_or_default();
         if title.is_empty() {
             continue;
@@ -894,30 +935,74 @@ async fn search_nyaa_rss(
         let mag = RE_MAG
             .get_or_init(|| Regex::new(r#"(?i)magnet:\?[^"'\s<]+"#).unwrap())
             .find(body)
-            .map(|m| m.as_str().replace("&amp;", "&"))
+            .map(|m| decode_html_entities_basic(m.as_str()))
             .unwrap_or_default();
-        let hash = RE_HASH
-            .get_or_init(|| Regex::new(r"(?i)<(?:nyaa:)?infoHash>([a-f0-9]{40})<").unwrap())
+        let hash = RE_HASH_TAG
+            .get_or_init(|| {
+                Regex::new(r"(?i)<(?:nyaa:)?info_?hash>\s*([a-f0-9]{40})\s*<").unwrap()
+            })
             .captures(body)
             .map(|c| c[1].to_ascii_lowercase())
-            .unwrap_or_else(|| extract_info_hash(&mag));
+            .or_else(|| {
+                let h = extract_info_hash(&mag);
+                (!h.is_empty()).then_some(h)
+            })
+            .or_else(|| {
+                RE_HASH_DESC
+                    .get_or_init(|| Regex::new(r"(?i)\bHash:\s*([a-f0-9]{40})\b").unwrap())
+                    .captures(body)
+                    .map(|c| c[1].to_ascii_lowercase())
+            })
+            .or_else(|| {
+                RE_HASH_URL
+                    .get_or_init(|| {
+                        Regex::new(r"(?i)(?:/|=)([a-f0-9]{40})(?:\.torrent|/|\b)").unwrap()
+                    })
+                    .captures(body)
+                    .map(|c| c[1].to_ascii_lowercase())
+            })
+            .unwrap_or_default();
         if hash.is_empty() {
             continue;
         }
-        let size_text = RE_SIZE
+        let size_text = RE_SIZE_TAG
             .get_or_init(|| Regex::new(r"(?i)<(?:nyaa:)?size>([^<]+)<").unwrap())
             .captures(body)
-            .map(|c| c[1].to_string())
+            .map(|c| c[1].trim().to_string())
+            .or_else(|| {
+                RE_SIZE_DESC
+                    .get_or_init(|| {
+                        Regex::new(r"(?i)\bSize:\s*([0-9.,]+\s*(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|B))\b")
+                            .unwrap()
+                    })
+                    .captures(body)
+                    .map(|c| c[1].trim().to_string())
+            })
             .unwrap_or_default();
-        let seeders = RE_SEEDS
-            .get_or_init(|| Regex::new(r"(?i)<(?:nyaa:)?seeders>(\d+)<").unwrap())
+        let size = size_text
+            .parse::<u64>()
+            .unwrap_or_else(|_| parse_size_to_bytes(&size_text));
+        let seeders = RE_SEEDS_TAG
+            .get_or_init(|| Regex::new(r"(?i)<(?:nyaa:)?seeders>\s*(\d+)\s*<").unwrap())
             .captures(body)
             .and_then(|c| c[1].parse::<u64>().ok())
+            .or_else(|| {
+                RE_SEEDS_DESC
+                    .get_or_init(|| Regex::new(r"(?i)\bSeeds?:\s*(\d+)").unwrap())
+                    .captures(body)
+                    .and_then(|c| c[1].parse::<u64>().ok())
+            })
             .unwrap_or(0);
-        let leechers = RE_LEECH
-            .get_or_init(|| Regex::new(r"(?i)<(?:nyaa:)?leechers>(\d+)<").unwrap())
+        let leechers = RE_LEECH_TAG
+            .get_or_init(|| Regex::new(r"(?i)<(?:nyaa:)?leechers>\s*(\d+)\s*<").unwrap())
             .captures(body)
             .and_then(|c| c[1].parse::<u64>().ok())
+            .or_else(|| {
+                RE_LEECH_DESC
+                    .get_or_init(|| Regex::new(r"(?i)\b(?:Peers?|Leeches?):\s*(\d+)").unwrap())
+                    .captures(body)
+                    .and_then(|c| c[1].parse::<u64>().ok())
+            })
             .unwrap_or(0);
         let published_at = RE_PUB
             .get_or_init(|| Regex::new(r"(?is)<pubDate>([^<]+)</pubDate>").unwrap())
@@ -930,7 +1015,7 @@ async fn search_nyaa_rss(
             } else {
                 build_magnet(&hash, &title)
             },
-            size: parse_size_to_bytes(&size_text),
+            size,
             seeders,
             leechers,
             source: source.into(),
@@ -938,6 +1023,333 @@ async fn search_nyaa_rss(
             info_hash: hash,
             published_at,
         });
+    }
+    out
+}
+
+async fn search_rss_feed(
+    client: reqwest::Client,
+    url: String,
+    source: &'static str,
+    category_filter: Option<&'static str>,
+) -> Result<Vec<SearchResult>> {
+    let xml = client
+        .get(&url)
+        .header("Accept", "application/rss+xml, application/xml, text/xml, */*")
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    Ok(parse_rss_feed_xml(&xml, source, category_filter))
+}
+
+async fn search_json_index(
+    client: reqwest::Client,
+    origin: &'static str,
+    source: &'static str,
+    query: String,
+    category: &'static str,
+) -> Result<Vec<SearchResult>> {
+    let url = format!(
+        "{}/api/search.json?q={}&category={}&limit=50&sort=seeds",
+        origin,
+        urlencoding::encode(&query),
+        urlencoding::encode(category)
+    );
+    let data: Value = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut out = Vec::new();
+    if let Some(arr) = data.get("results").and_then(|v| v.as_array()) {
+        for item in arr {
+            let title = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let mag = item.get("magnet").and_then(|v| v.as_str()).unwrap_or("");
+            let hash = item
+                .get("infohash")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|h| h.len() == 40 && h.chars().all(|c| c.is_ascii_hexdigit()))
+                .unwrap_or_else(|| extract_info_hash(mag));
+            if title.is_empty() || hash.len() != 40 {
+                continue;
+            }
+            let seeds = item.get("seeds").and_then(|v| v.as_u64()).unwrap_or(0);
+            let peers = item.get("peers").and_then(|v| v.as_u64()).unwrap_or(0);
+            let size = item.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+            let published_at =
+                parse_timestamp_val(item.get("added_iso").or_else(|| item.get("added")));
+            out.push(SearchResult {
+                title: title.to_string(),
+                magnet: if mag.starts_with("magnet:") {
+                    mag.to_string()
+                } else {
+                    build_magnet(&hash, title)
+                },
+                size,
+                seeders: seeds,
+                leechers: peers.saturating_sub(seeds),
+                source: source.into(),
+                resolution: detect_resolution(title),
+                info_hash: hash,
+                published_at,
+            });
+        }
+    }
+    Ok(out)
+}
+
+async fn search_therarbg(client: reqwest::Client, query: String) -> Result<Vec<SearchResult>> {
+    const HOSTS: &[&str] = &["therarbg.com", "torrentgalaxy.info", "therarbg.to"];
+    let enc = urlencoding::encode(&query);
+    let mut data: Option<Value> = None;
+    for host in HOSTS {
+        let url = format!("https://{}/get-posts/keywords:{}/?format=json", host, enc);
+        if let Ok(resp) = client
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    data = Some(val);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(data) = data else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = data.get("results").and_then(|v| v.as_array()) {
+        for item in arr {
+            let title = item.get("n").and_then(|v| v.as_str()).unwrap_or("");
+            let hash = item
+                .get("h")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if title.is_empty() || hash.len() != 40 {
+                continue;
+            }
+            let size = item.get("s").and_then(|v| v.as_u64()).unwrap_or(0);
+            let seeders = item.get("se").and_then(|v| v.as_u64()).unwrap_or(0);
+            let leechers = item.get("le").and_then(|v| v.as_u64()).unwrap_or(0);
+            let published_at = parse_timestamp_val(item.get("a"));
+            out.push(SearchResult {
+                title: title.to_string(),
+                magnet: build_magnet(&hash, title),
+                size,
+                seeders,
+                leechers,
+                source: "therarbg".into(),
+                resolution: detect_resolution(title),
+                info_hash: hash,
+                published_at,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn parse_tpb_mirror_html(html: &str) -> Vec<SearchResult> {
+    static RE_ROW: OnceLock<Regex> = OnceLock::new();
+    static RE_MAG: OnceLock<Regex> = OnceLock::new();
+    static RE_TITLE_ATTR: OnceLock<Regex> = OnceLock::new();
+    static RE_LINK_TEXT: OnceLock<Regex> = OnceLock::new();
+    static RE_TD: OnceLock<Regex> = OnceLock::new();
+    static RE_SIZE: OnceLock<Regex> = OnceLock::new();
+
+    let re_row = RE_ROW.get_or_init(|| Regex::new(r"(?is)<tr[^>]*>([\s\S]*?)</tr>").unwrap());
+    let re_mag = RE_MAG.get_or_init(|| Regex::new(r#"(?i)href=["'](magnet:\?[^"']+)["']"#).unwrap());
+    let re_title_attr =
+        RE_TITLE_ATTR.get_or_init(|| Regex::new(r#"(?i)title=["']Details for ([^"']+)["']"#).unwrap());
+    let re_link_text = RE_LINK_TEXT.get_or_init(|| Regex::new(r"(?i)<a[^>]+>([^<]{3,})</a>").unwrap());
+    let re_td = RE_TD.get_or_init(|| Regex::new(r"(?is)<td[^>]*>([\s\S]*?)</td>").unwrap());
+    let re_size =
+        RE_SIZE.get_or_init(|| Regex::new(r"(?i)(\d+(?:\.\d+)?\s*[KMGT]i?B)").unwrap());
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for cap in re_row.captures_iter(html) {
+        let row = &cap[1];
+        let Some(mag_cap) = re_mag.captures(row) else {
+            continue;
+        };
+        let magnet = decode_html_entities_basic(&mag_cap[1]);
+        let hash = extract_info_hash(&magnet);
+        if hash.is_empty() || !seen.insert(hash.clone()) {
+            continue;
+        }
+        let title = re_title_attr
+            .captures(row)
+            .or_else(|| re_link_text.captures(row))
+            .map(|c| decode_html_entities_basic(c[1].trim()))
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let tds: Vec<String> = re_td
+            .captures_iter(row)
+            .map(|c| strip_html_tags(&c[1]))
+            .collect();
+        let mut size = 0u64;
+        for td in &tds {
+            if size == 0 {
+                if let Some(sc) = re_size.captures(td) {
+                    size = parse_size_to_bytes(&sc[1]);
+                }
+            }
+        }
+        let nums: Vec<u64> = tds
+            .iter()
+            .filter_map(|td| td.trim().parse::<u64>().ok())
+            .collect();
+        let seeders = nums.first().copied().unwrap_or(0);
+        let leechers = nums.get(1).copied().unwrap_or(0);
+        out.push(SearchResult {
+            title: title.clone(),
+            magnet: if magnet.starts_with("magnet:") {
+                magnet
+            } else {
+                build_magnet(&hash, &title)
+            },
+            size,
+            seeders,
+            leechers,
+            source: "tpbmirror".into(),
+            resolution: detect_resolution(&title),
+            info_hash: hash,
+            published_at: None,
+        });
+    }
+    out
+}
+
+async fn search_tpbmirror(client: reqwest::Client, query: String) -> Result<Vec<SearchResult>> {
+    let enc = urlencoding::encode(&query);
+    let paths = [
+        format!("https://pirateproxy.live/search/{}/1/99/0", enc),
+        format!("https://thepiratebay10.info/search/{}/1/99/0", enc),
+    ];
+    for url in &paths {
+        if let Ok(resp) = client.get(url).header("Accept", "text/html").send().await {
+            if resp.status().is_success() {
+                if let Ok(html) = resp.text().await {
+                    if html.to_ascii_lowercase().contains("magnet:?") {
+                        return Ok(parse_tpb_mirror_html(&html));
+                    }
+                }
+            }
+        }
+    }
+    Ok(Vec::new())
+}
+
+async fn search_animetosho(client: reqwest::Client, query: String) -> Result<Vec<SearchResult>> {
+    let url = format!(
+        "https://feed.animetosho.org/json?q={}",
+        urlencoding::encode(&query)
+    );
+    let data: Value = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut out = Vec::new();
+    if let Some(arr) = data.as_array() {
+        for item in arr {
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let mag = item.get("magnet_uri").and_then(|v| v.as_str()).unwrap_or("");
+            let hash = item
+                .get("info_hash")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|h| h.len() == 40)
+                .unwrap_or_else(|| extract_info_hash(mag));
+            if title.is_empty() || hash.is_empty() {
+                continue;
+            }
+            out.push(SearchResult {
+                title: title.to_string(),
+                magnet: if mag.starts_with("magnet:") {
+                    mag.to_string()
+                } else {
+                    build_magnet(&hash, title)
+                },
+                size: item.get("total_size").and_then(|v| v.as_u64()).unwrap_or(0),
+                seeders: item.get("seeders").and_then(|v| v.as_u64()).unwrap_or(0),
+                leechers: item.get("leechers").and_then(|v| v.as_u64()).unwrap_or(0),
+                source: "animetosho".into(),
+                resolution: detect_resolution(title),
+                info_hash: hash,
+                published_at: parse_timestamp_val(item.get("timestamp")),
+            });
+        }
+    }
+    Ok(out)
+}
+
+async fn search_bangumi(client: reqwest::Client, query: String) -> Result<Vec<SearchResult>> {
+    let body = json!({ "query": query, "limit": 50 });
+    let data: Value = client
+        .post("https://bangumi.moe/api/v2/torrent/search")
+        .header("Accept", "application/json")
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut out = Vec::new();
+    if let Some(arr) = data.get("torrents").and_then(|v| v.as_array()) {
+        for item in arr {
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let mag = item.get("magnet").and_then(|v| v.as_str()).unwrap_or("");
+            let hash = item
+                .get("infoHash")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| extract_info_hash(mag));
+            if title.is_empty() || hash.is_empty() {
+                continue;
+            }
+            let size = item
+                .get("size")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().map(parse_size_to_bytes)))
+                .unwrap_or(0);
+            let published_at = parse_timestamp_val(
+                item.get("publish_time")
+                    .or_else(|| item.get("created"))
+                    .or_else(|| item.get("update_time")),
+            );
+            out.push(SearchResult {
+                title: title.to_string(),
+                magnet: if mag.starts_with("magnet:") {
+                    mag.to_string()
+                } else {
+                    build_magnet(&hash, title)
+                },
+                size,
+                seeders: item.get("seeders").and_then(|v| v.as_u64()).unwrap_or(0),
+                leechers: item.get("leechers").and_then(|v| v.as_u64()).unwrap_or(0),
+                source: "bangumi".into(),
+                resolution: detect_resolution(title),
+                info_hash: hash,
+                published_at,
+            });
+        }
     }
     Ok(out)
 }
@@ -1002,83 +1414,6 @@ async fn search_jackett(
     Ok(out)
 }
 
-async fn search_html_magnets(
-    client: reqwest::Client,
-    url: String,
-    source: &'static str,
-) -> Result<Vec<SearchResult>> {
-    let html = client
-        .get(&url)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    static RE_MAG: OnceLock<Regex> = OnceLock::new();
-    static RE_DN: OnceLock<Regex> = OnceLock::new();
-    static RE_SIZE: OnceLock<Regex> = OnceLock::new();
-    static RE_NUM: OnceLock<Regex> = OnceLock::new();
-    static RE_ISO: OnceLock<Regex> = OnceLock::new();
-
-    let re_mag = RE_MAG.get_or_init(|| Regex::new(r#"(?i)magnet:\?[^"'\s<>]+"#).unwrap());
-    let re_dn = RE_DN.get_or_init(|| Regex::new(r"(?i)[?&]dn=([^&]+)").unwrap());
-    let re_size = RE_SIZE
-        .get_or_init(|| Regex::new(r"(?i)(\d+(?:\.\d+)?\s*(?:GiB|MiB|GB|MB))").unwrap());
-    let re_num = RE_NUM.get_or_init(|| Regex::new(r"<td[^>]*>\s*(\d{1,6})\s*</td>").unwrap());
-    let re_iso = RE_ISO.get_or_init(|| Regex::new(r"\b(20\d{2}-\d{2}-\d{2})\b").unwrap());
-
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for m in re_mag.find_iter(&html) {
-        let mag = m.as_str().replace("&amp;", "&");
-        let hash = extract_info_hash(&mag);
-        if hash.is_empty() || !seen.insert(hash.clone()) {
-            continue;
-        }
-        let title = re_dn
-            .captures(&mag)
-            .and_then(|c| urlencoding::decode(&c[1]).ok().map(|s| s.into_owned()))
-            .map(|s| s.replace('+', " "))
-            .unwrap_or_default();
-        if title.trim().is_empty() {
-            continue;
-        }
-        // Inspect nearby HTML snippet (~400 bytes around magnet link) for size & seeders
-        let start = m.start().saturating_sub(250);
-        let end = (m.end() + 450).min(html.len());
-        let mut s_idx = start;
-        while s_idx > 0 && !html.is_char_boundary(s_idx) {
-            s_idx -= 1;
-        }
-        let mut e_idx = end;
-        while e_idx < html.len() && !html.is_char_boundary(e_idx) {
-            e_idx += 1;
-        }
-        let ctx = &html[s_idx..e_idx];
-        let size = re_size
-            .captures(ctx)
-            .map(|c| parse_size_to_bytes(&c[1]))
-            .unwrap_or(0);
-        let seeders = re_num
-            .captures(ctx)
-            .and_then(|c| c[1].parse::<u64>().ok())
-            .unwrap_or(1);
-        let published_at = re_iso.captures(ctx).and_then(|c| parse_date_str(&c[1]));
-        out.push(SearchResult {
-            title: title.trim().to_string(),
-            magnet: mag,
-            size,
-            seeders,
-            leechers: 0,
-            source: source.into(),
-            resolution: detect_resolution(&title),
-            info_hash: hash,
-            published_at,
-        });
-    }
-    Ok(out)
-}
-
 async fn search_subsplease(client: reqwest::Client, query: String) -> Result<Vec<SearchResult>> {
     let url = format!(
         "https://subsplease.org/api/?f=search&tz=UTC&s={}",
@@ -1133,8 +1468,11 @@ async fn run_parallel_indexers(
     let mut set: JoinSet<Result<Vec<SearchResult>>> = JoinSet::new();
     let enc = urlencoding::encode(query).into_owned();
 
-    if src.apibay || src.tpbmirror {
+    if src.apibay {
         set.spawn(search_apibay(client.clone(), query.to_string()));
+    }
+    if src.tpbmirror {
+        set.spawn(search_tpbmirror(client.clone(), query.to_string()));
     }
     if src.knaben {
         set.spawn(search_knaben(client.clone(), query.to_string()));
@@ -1151,66 +1489,75 @@ async fn run_parallel_indexers(
     if src.solidtorrents {
         set.spawn(search_solidtorrents(client.clone(), query.to_string()));
     }
+    let json_cat = if is_movie { "movies" } else { "television" };
     if src.yourbittorrent {
-        let u = format!("https://yourbittorrent.com/?q={}", enc);
-        set.spawn(search_html_magnets(client.clone(), u, "yourbittorrent"));
+        set.spawn(search_json_index(
+            client.clone(),
+            "https://yourbittorrent.com",
+            "yourbittorrent",
+            query.to_string(),
+            json_cat,
+        ));
     }
     if src.torrentfunk {
-        let u = format!("https://www.torrentfunk.com/all/torrents/{}.html", enc);
-        set.spawn(search_html_magnets(client.clone(), u, "torrentfunk"));
+        set.spawn(search_json_index(
+            client.clone(),
+            "https://www.torrentfunk.com",
+            "torrentfunk",
+            query.to_string(),
+            json_cat,
+        ));
     }
     if src.torrentz {
-        let u = format!("https://torrentz2.nz/search?q={}", enc);
-        set.spawn(search_html_magnets(client.clone(), u, "torrentz"));
+        let u = format!("https://torrentz.cc/feed?q={}", enc);
+        let tz_cat = if is_movie { "movies" } else { "tv" };
+        set.spawn(search_rss_feed(client.clone(), u, "torrentz", Some(tz_cat)));
     }
     if src.therarbg {
-        let u = format!("https://therarbg.to/get-posts/keywords:{}/", enc);
-        set.spawn(search_html_magnets(client.clone(), u, "therarbg"));
+        set.spawn(search_therarbg(client.clone(), query.to_string()));
     }
     if src.torrentdownloads {
         let u = format!("https://www.torrentdownloads.pro/rss.xml?type=search&search={}", enc);
-        set.spawn(search_nyaa_rss(client.clone(), u, "torrentdownloads"));
+        set.spawn(search_rss_feed(client.clone(), u, "torrentdownloads", None));
     }
     if src.torrentdownload {
         let u = format!("https://www.torrentdownload.info/feed?q={}", enc);
-        set.spawn(search_nyaa_rss(client.clone(), u, "torrentdownload"));
+        set.spawn(search_rss_feed(client.clone(), u, "torrentdownload", None));
     }
     if src.limetorrents {
         let u = format!("https://www.limetorrents.lol/searchrss/{}/", enc);
-        set.spawn(search_nyaa_rss(client.clone(), u, "limetorrents"));
+        set.spawn(search_rss_feed(client.clone(), u, "limetorrents", None));
     }
     // Anime indexers
     if src.nyaa {
         let u = format!("https://nyaa.si/?page=rss&q={}&c=1_0&f=0", enc);
-        set.spawn(search_nyaa_rss(client.clone(), u, "nyaa"));
+        set.spawn(search_rss_feed(client.clone(), u, "nyaa", None));
     }
     if src.sukebei {
         let u = format!("https://sukebei.nyaa.si/?page=rss&q={}&c=0_0&f=0", enc);
-        set.spawn(search_nyaa_rss(client.clone(), u, "sukebei"));
+        set.spawn(search_rss_feed(client.clone(), u, "sukebei", None));
     }
     if src.animetosho {
-        let u = format!("https://feed.animetosho.org/rss2?q={}", enc);
-        set.spawn(search_nyaa_rss(client.clone(), u, "animetosho"));
+        set.spawn(search_animetosho(client.clone(), query.to_string()));
     }
     if src.tokyotosho {
         let u = format!("https://www.tokyotosho.info/rss.php?terms={}", enc);
-        set.spawn(search_nyaa_rss(client.clone(), u, "tokyotosho"));
+        set.spawn(search_rss_feed(client.clone(), u, "tokyotosho", None));
     }
     if src.bangumi {
-        let u = format!("https://bangumi.moe/rss/search/{}", enc);
-        set.spawn(search_nyaa_rss(client.clone(), u, "bangumi"));
+        set.spawn(search_bangumi(client.clone(), query.to_string()));
     }
     if src.mikan {
         let u = format!("https://mikanani.me/RSS/Search?searchstr={}", enc);
-        set.spawn(search_nyaa_rss(client.clone(), u, "mikan"));
+        set.spawn(search_rss_feed(client.clone(), u, "mikan", None));
     }
     if src.dmhy {
         let u = format!("https://share.dmhy.org/topics/rss/rss.xml?keyword={}", enc);
-        set.spawn(search_nyaa_rss(client.clone(), u, "dmhy"));
+        set.spawn(search_rss_feed(client.clone(), u, "dmhy", None));
     }
     if src.acgnx {
         let u = format!("https://share.acgnx.se/rss.xml?keyword={}", enc);
-        set.spawn(search_nyaa_rss(client.clone(), u, "acgnx"));
+        set.spawn(search_rss_feed(client.clone(), u, "acgnx", None));
     }
     if src.subsplease {
         set.spawn(search_subsplease(client.clone(), query.to_string()));
@@ -1390,5 +1737,46 @@ mod tests {
         assert!(check_metadata_quality("Bad.Day.2026.1080p.WEB-DL.mkv", 4500 * mb, "Bad Day 1080p", &rules).is_ok());
         assert!(check_metadata_quality("Bad.Day.2026.mkv", 900 * mb, "Bad Day", &rules).is_err());
         assert!(check_metadata_quality("Bad.Day.2026.mkv", 2000 * mb, "Bad Day", &rules).is_ok());
+    }
+
+    #[test]
+    fn torrentz_rss_and_tpb_mirror_parsers_extract_metadata() {
+        let xml = r#"
+        <rss><channel>
+          <item>
+            <title>Test.Movie.2026.2160p.WEB-DL</title>
+            <category>Movies</category>
+            <description>Size: 12.5 GB Seeds: 142 Peers: 19 Hash: 0123456789abcdef0123456789abcdef01234567</description>
+            <pubDate>Tue, 29 Dec 2026 18:00:00 +0000</pubDate>
+          </item>
+          <item>
+            <title>Wrong.Cat.2026.1080p</title>
+            <category>Games</category>
+            <description>Size: 5 GB Seeds: 50 Peers: 2 Hash: fedcba9876543210fedcba9876543210fedcba98</description>
+          </item>
+        </channel></rss>"#;
+        let tz = parse_rss_feed_xml(xml, "torrentz", Some("movies"));
+        assert_eq!(tz.len(), 1);
+        assert_eq!(tz[0].seeders, 142);
+        assert_eq!(tz[0].leechers, 19);
+        assert_eq!(tz[0].resolution.as_deref(), Some("2160p"));
+        assert!(tz[0].size > 12_000_000_000);
+        assert!(tz[0].published_at.is_some());
+
+        let html = r#"
+        <tr>
+          <td>Video</td>
+          <td><a title="Details for Test.Show.S01E01.1080p" href="/t/1">Test.Show.S01E01.1080p</a>
+              <a href="magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01&amp;dn=Test">M</a></td>
+          <td>2.4 GiB</td>
+          <td>88</td>
+          <td>12</td>
+        </tr>"#;
+        let tpb = parse_tpb_mirror_html(html);
+        assert_eq!(tpb.len(), 1);
+        assert_eq!(tpb[0].title, "Test.Show.S01E01.1080p");
+        assert_eq!(tpb[0].seeders, 88);
+        assert_eq!(tpb[0].leechers, 12);
+        assert!(tpb[0].size > 2_000_000_000);
     }
 }
