@@ -304,17 +304,6 @@ pub async fn fetch_trailer_url(imdb_id: &str) -> Result<String> {
             }
         }
     }
-    // Optional Webclaw TLS-fingerprinted fallback when IMDb GraphQL is blocked or empty
-    if let Some(bin) = crate::webclaw::detect_webclaw("") {
-        let page_url = format!("https://www.imdb.com/title/{}/", id);
-        if let Ok(html) = crate::webclaw::fetch_raw_html(&bin, &page_url, 15).await {
-            if let Ok(re) = regex::Regex::new(r#"(?i)https://imdb-video\.media-imdb\.com/[^"'\s\\]+\.mp4[^"'\s\\]*"#) {
-                if let Some(m) = re.find(&html) {
-                    return Ok(m.as_str().replace("\\u0026", "&").replace("&amp;", "&"));
-                }
-            }
-        }
-    }
     Ok(fallback)
 }
 

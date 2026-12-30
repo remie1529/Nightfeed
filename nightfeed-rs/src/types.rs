@@ -83,8 +83,6 @@ pub struct TorrentSources {
     pub sukebei: bool,
     #[serde(default)]
     pub jackett: bool,
-    #[serde(default)]
-    pub uindex: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -116,7 +114,6 @@ impl Default for TorrentSources {
             subsplease: false,
             sukebei: false,
             jackett: false,
-            uindex: false,
             extra: Map::new(),
         }
     }
@@ -175,8 +172,6 @@ pub struct AppSettings {
     pub jackett_url: String,
     #[serde(default)]
     pub jackett_api_key: String,
-    #[serde(default)]
-    pub webclaw_path: String,
     #[serde(default)]
     pub torrent_block_tv: String,
     #[serde(default)]
@@ -420,7 +415,6 @@ impl Default for AppSettings {
             torrent_sources: TorrentSources::default(),
             jackett_url: default_jackett_url(),
             jackett_api_key: String::new(),
-            webclaw_path: String::new(),
             torrent_block_tv: String::new(),
             torrent_block_movies: String::new(),
             min_seeders: 8,
