@@ -330,6 +330,7 @@ pub fn title_matches_movie_year(
     let Some(year) = expected_year else {
         return true;
     };
+    let current_year = chrono::Datelike::year(&chrono::Local::now());
     static RE_YEAR: OnceLock<Regex> = OnceLock::new();
     let re = RE_YEAR.get_or_init(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
     let title_years: HashSet<i32> = re
@@ -341,17 +342,176 @@ pub fn title_matches_movie_year(
         .filter_map(|c| c.get(1)?.as_str().parse::<i32>().ok())
         .collect();
     if found.is_empty() {
+        // A future-year movie must never match a yearless torrent, and date-stamped clips
+        // (e.g. "25 04 04") are never movies.
+        if year > current_year {
+            return false;
+        }
+        static RE_YYMMDD: OnceLock<Regex> = OnceLock::new();
+        if RE_YYMMDD
+            .get_or_init(|| Regex::new(r"\b2\d[.\s_-](?:0[1-9]|1[0-2])[.\s_-](?:0[1-9]|[12]\d|3[01])\b").unwrap())
+            .is_match(torrent_title)
+        {
+            return false;
+        }
         return true;
     }
-    if found.iter().any(|&y| (y - year).abs() <= 1) {
-        return true;
-    }
-    // Reject if the only years present are non-title mismatched years
     let non_title: Vec<i32> = found
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|y| !title_years.contains(y))
         .collect();
-    non_title.is_empty()
+    let check_years = if non_title.is_empty() { &found } else { &non_title };
+    check_years.iter().any(|&y| {
+        y == year
+            || (y == year + 1 && y <= current_year)
+            || (y == year - 1 && year <= current_year)
+    })
+}
+
+/// Strict movie title matcher: rejects TV episodes (`SxxExx` / `NxNN` / `Season N`) and `XXX`
+/// adult releases, extracts the title *before* the release year or quality tag, and requires an
+/// exact word-sequence match against `movie_title` (so `"The Rescue"` never matches
+/// `"Christmas to the Rescue"`, `"Pokemon S19E107 Big Brother to the Rescue"`, or `"Neighbor To The Rescue XXX"`).
+pub fn title_matches_movie(
+    torrent_title: &str,
+    movie_title: &str,
+    expected_year: Option<i32>,
+) -> bool {
+    let movie_words = normalize_words(movie_title);
+    if movie_words.is_empty() {
+        return true;
+    }
+
+    static RE_TV_MARKER: OnceLock<Regex> = OnceLock::new();
+    if RE_TV_MARKER
+        .get_or_init(|| {
+            Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s\d{1,2}e\d{1,3}|\d{1,2}x\d{2}|season\s+\d+|complete\s+(?:season|series))(?:[^a-z0-9]|$)")
+                .unwrap()
+        })
+        .is_match(torrent_title)
+    {
+        return false;
+    }
+
+    static RE_XXX: OnceLock<Regex> = OnceLock::new();
+    if !movie_title.to_ascii_lowercase().contains("xxx")
+        && RE_XXX
+            .get_or_init(|| Regex::new(r"(?i)(?:^|[^a-z0-9])xxx(?:[^a-z0-9]|$)").unwrap())
+            .is_match(torrent_title)
+    {
+        return false;
+    }
+
+    // Strip leading release group tags / leading dashes (e.g. "[YTS.MX] ", "- ")
+    static RE_LEAD: OnceLock<Regex> = OnceLock::new();
+    let stripped = RE_LEAD
+        .get_or_init(|| Regex::new(r"^\s*(?:(?:\[[^\]]+\]\s*)+|[-–—]+\s*)+").unwrap())
+        .replace(torrent_title, "");
+
+    // Find the release-year boundary (skipping years that belong to the movie title itself,
+    // e.g. "2049" in "Blade Runner 2049 2017"). Use zero-width `\b` so adjacent `.2049.2017.`
+    // matches both years without consuming the separator dot.
+    static RE_YEAR: OnceLock<Regex> = OnceLock::new();
+    let re_year = RE_YEAR.get_or_init(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
+    let title_years: HashSet<i32> = re_year
+        .captures_iter(movie_title)
+        .filter_map(|c| c.get(1)?.as_str().parse::<i32>().ok())
+        .collect();
+
+    let mut cut_idx: Option<usize> = None;
+    for cap in re_year.captures_iter(&stripped) {
+        if let Some(ym) = cap.get(1) {
+            if let Ok(y) = ym.as_str().parse::<i32>() {
+                let is_release_year = !title_years.contains(&y)
+                    || expected_year.map(|ey| (ey - y).abs() <= 1).unwrap_or(false)
+                        && ym.start() > movie_title.len() / 2;
+                if is_release_year {
+                    cut_idx = Some(ym.start());
+                    break;
+                }
+            }
+        }
+    }
+
+    static RE_TECH: OnceLock<Regex> = OnceLock::new();
+    let tech_idx = RE_TECH
+        .get_or_init(|| {
+            Regex::new(r"(?i)(?:^|[^a-z0-9])(2160p|1080p|1080i|720p|480p|4k|uhd|web[\s._-]?dl|webrip|bluray|blu[\s._-]?ray|bdrip|brrip|hdrip|dvdrip|remux|hdtv|x264|x265|h264|h265|hevc|av1)(?:[^a-z0-9]|$)")
+                .unwrap()
+        })
+        .find(&stripped)
+        .map(|m| m.start());
+
+    let boundary = match (cut_idx, tech_idx) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let prefix = match boundary {
+        Some(idx) => &stripped[..idx],
+        None => &stripped,
+    };
+
+    let mut prefix_words = normalize_words(prefix);
+    if prefix_words.is_empty() {
+        return false;
+    }
+
+    let movie_word_set: HashSet<&str> = movie_words.iter().map(|s| s.as_str()).collect();
+    // Strip trailing edition descriptors only when not part of the movie's own title
+    while prefix_words.len() > 1 {
+        let last = prefix_words.last().unwrap().as_str();
+        let is_edition = matches!(
+            last,
+            "extended"
+                | "unrated"
+                | "uncut"
+                | "remastered"
+                | "repack"
+                | "proper"
+                | "directors"
+                | "director"
+                | "cut"
+                | "theatrical"
+                | "imax"
+                | "edition"
+                | "special"
+                | "ultimate"
+                | "hybrid"
+                | "dc"
+                | "ee"
+        );
+        if is_edition && !movie_word_set.contains(last) {
+            prefix_words.pop();
+        } else {
+            break;
+        }
+    }
+
+    if prefix_words.join("") == movie_words.join("") {
+        return true;
+    }
+
+    let stop: HashSet<&str> = ["the", "a", "an", "of", "and"].into();
+    let movie_sig: Vec<&str> = movie_words
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|w| !stop.contains(w))
+        .collect();
+    let prefix_sig: Vec<&str> = prefix_words
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|w| !stop.contains(w))
+        .collect();
+
+    if !movie_sig.is_empty()
+        && !prefix_sig.is_empty()
+        && (prefix_sig == movie_sig || prefix_sig.join("") == movie_sig.join(""))
+    {
+        return true;
+    }
+
+    false
 }
 
 pub fn size_ok_for_auto(size: u64, is_movie: bool, res: Option<&str>, rules: &QualityRules) -> bool {
@@ -1790,15 +1950,27 @@ pub async fn search_movie_torrents(
             known_titles.push(aka);
         }
     }
+    let raw_count = raw.len();
     let mut filtered: Vec<SearchResult> = raw
         .into_iter()
         .filter(|r| {
             !torrent_title_blocked(&r.title, &settings.torrent_block_movies)
                 && known_titles.iter().any(|t| {
-                    title_matches_show(&r.title, t) && title_matches_movie_year(&r.title, year, t)
+                    title_matches_movie(&r.title, t, year)
+                        && title_matches_movie_year(&r.title, year, t)
                 })
         })
         .collect();
+    append_log(
+        "search",
+        &format!(
+            "Movie filter for \"{}{}\": {}/{} kept",
+            title,
+            year.map(|y| format!(" ({})", y)).unwrap_or_default(),
+            filtered.len(),
+            raw_count
+        ),
+    );
     filtered.sort_by(|a, b| {
         let ap = (a.resolution.as_deref() == Some(preferred)) as u8;
         let bp = (b.resolution.as_deref() == Some(preferred)) as u8;
@@ -1849,6 +2021,53 @@ mod tests {
             "The.Odyssey.1954.1080p.BluRay",
             Some(2026),
             "The Odyssey"
+        ));
+
+        // Strict movie matcher rejects TV episodes, XXX clips, and unrelated titles sharing one word
+        assert!(title_matches_movie(
+            "The.Rescue.2027.1080p.WEB-DL.DDP5.1.H.264",
+            "The Rescue",
+            Some(2027)
+        ));
+        assert!(title_matches_movie(
+            "Blade.Runner.2049.2017.EXTENDED.2160p.UHD.BluRay",
+            "Blade Runner 2049",
+            Some(2017)
+        ));
+        assert!(title_matches_movie(
+            "The Hunger Games Sunrise On The Reaping (2026) [1080p] [WEBRip]",
+            "The Hunger Games: Sunrise on the Reaping",
+            Some(2026)
+        ));
+        assert!(!title_matches_movie(
+            "- Pokemon S19E107 Big Brother to the Rescue 1080p AMZN WEB-DL",
+            "The Rescue",
+            Some(2027)
+        ));
+        assert!(!title_matches_movie(
+            "Milfed 25 04 04 Kenzie Taylor Neighbor To The Rescue XXX 1080p MP4-WRB",
+            "The Rescue",
+            Some(2027)
+        ));
+        assert!(!title_matches_movie(
+            "Make That Movie S01E06 The Rescue Most Brave 1080p ALL4 WEB DL",
+            "The Rescue",
+            Some(2027)
+        ));
+        assert!(!title_matches_movie(
+            "Christmas to the Rescue 2026 1080p WEB-DL HEVC x265 5 1 BONE mkv",
+            "The Rescue",
+            Some(2027)
+        ));
+        assert!(!title_matches_movie(
+            "PAW Patrol S11E19 Hum-Patrol to the Rescue 1080p",
+            "The Rescue",
+            Some(2027)
+        ));
+        assert!(!title_matches_movie_year(
+            "Christmas to the Rescue 2026 1080p WEB-DL",
+            Some(2027),
+            "The Rescue"
         ));
     }
 

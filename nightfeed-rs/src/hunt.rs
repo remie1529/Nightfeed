@@ -4,8 +4,8 @@ use crate::search::{
 };
 use crate::store::{append_log, scan_all_local_statuses};
 use crate::torrent_engine::{DownloadTarget, StartDownloadRequest};
-use crate::types::{AppData, Episode, QualityRules, TorrentCandidate};
-use chrono::{DateTime, Local, Utc};
+use crate::types::{AppData, Episode, Movie, QualityRules, TorrentCandidate};
+use chrono::{Datelike, DateTime, Local, Utc};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -90,13 +90,32 @@ fn episode_ready_for_hunt(ep: &Episode, today: &str, delay_minutes: u64) -> bool
     true
 }
 
+/// Returns true if a movie has already been released (so future/upcoming theatrical movies
+/// like a 2027 film in 2026 are never auto-hunted).
+fn movie_ready_for_hunt(movie: &Movie, today: &str, current_year: i32) -> bool {
+    if let Some(ref rel) = movie.release_date {
+        let t = rel.trim();
+        if t.len() >= 10 && t > today {
+            return false;
+        }
+    }
+    if let Some(y) = movie.release_year {
+        if y > current_year {
+            return false;
+        }
+    }
+    true
+}
+
 /// Plan missing episode & movie downloads using the exact settings & tried hashes from `torrent-data.json`.
 pub async fn plan_auto_hunt(
     mut data: AppData,
     busy_episodes: HashSet<(i64, i32, i32)>,
     busy_movies: HashSet<i64>,
 ) -> Vec<StartDownloadRequest> {
-    let today = Local::now().format("%Y-%m-%d").to_string();
+    let now_local = Local::now();
+    let today = now_local.format("%Y-%m-%d").to_string();
+    let current_year = now_local.year();
 
     // Refresh local statuses on a blocking thread (fast 1-pass across ALL configured TV & movie
     // library roots) so episodes that aired today flip `upcoming` -> `missing` and files already
@@ -136,7 +155,11 @@ pub async fn plan_auto_hunt(
     let missing_movie_count: usize = data
         .movies
         .iter()
-        .filter(|m| m.monitored != Some(false) && m.status != "downloaded")
+        .filter(|m| {
+            m.monitored != Some(false)
+                && m.status != "downloaded"
+                && movie_ready_for_hunt(m, &today, current_year)
+        })
         .count();
     append_log(
         "hunt",
@@ -350,6 +373,9 @@ pub async fn plan_auto_hunt(
             if movie.monitored == Some(false) {
                 continue;
             }
+            if !movie_ready_for_hunt(movie, &today, current_year) {
+                continue;
+            }
             let rules = QualityRules::for_movie(settings, Some(movie));
             let is_upgrade = if movie.status == "downloaded" {
                 if !settings.auto_upgrade_enabled {
@@ -506,5 +532,21 @@ mod tests {
             known_local_resolution(Some("1080p"), Some("F:\\TV\\Show - S01E01 720p.mkv")).as_deref(),
             Some("1080p")
         );
+    }
+
+    #[test]
+    fn future_unreleased_movie_is_skipped_by_auto_hunt() {
+        let mut m = Movie::default();
+        m.title = "The Rescue".into();
+        m.release_year = Some(2027);
+        m.release_date = Some("2027-01-29".into());
+        assert!(!movie_ready_for_hunt(&m, "2026-12-31", 2026));
+        assert!(!movie_ready_for_hunt(&m, "2027-01-15", 2027));
+        assert!(movie_ready_for_hunt(&m, "2027-01-29", 2027));
+
+        let mut year_only = Movie::default();
+        year_only.release_year = Some(2027);
+        assert!(!movie_ready_for_hunt(&year_only, "2026-12-31", 2026));
+        assert!(movie_ready_for_hunt(&year_only, "2027-01-01", 2027));
     }
 }
