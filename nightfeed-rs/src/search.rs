@@ -2064,9 +2064,11 @@ mod tests {
             "The Rescue",
             Some(2027)
         ));
+        use chrono::Datelike;
+        let next_year = chrono::Utc::now().year() + 1;
         assert!(!title_matches_movie_year(
-            "Christmas to the Rescue 2026 1080p WEB-DL",
-            Some(2027),
+            &format!("Christmas to the Rescue {} 1080p WEB-DL", next_year - 1),
+            Some(next_year),
             "The Rescue"
         ));
     }

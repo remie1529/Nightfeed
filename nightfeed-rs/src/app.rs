@@ -309,6 +309,8 @@ pub struct NightfeedApp {
     last_dl_persist: std::time::Instant,
     started_at: std::time::Instant,
     last_scheduled_cycle: std::time::Instant,
+    last_vpn_session_key: (Option<String>, u64),
+    vpn_recovery_retry_at: Option<std::time::Instant>,
 
     // Calendar state
     calendar_week_offset: i64,
@@ -644,6 +646,8 @@ impl NightfeedApp {
             last_dl_persist: std::time::Instant::now(),
             started_at: std::time::Instant::now(),
             last_scheduled_cycle: std::time::Instant::now(),
+            last_vpn_session_key: (None, 0),
+            vpn_recovery_retry_at: None,
             calendar_week_offset: 0,
             settings_dirty: false,
             update_checking: false,
@@ -804,8 +808,36 @@ impl NightfeedApp {
     }
 
     fn poll_engine(&mut self, ctx: &egui::Context) {
+        let vpn_st = self.vpn.status();
         if self.vpn.kill_switch_active() {
             self.engine.pause_all_for_kill_switch();
+        }
+        // Invalidate any cached librqbit session whenever OpenVPN soft-reconnects, changes
+        // IP, or refreshes its split-tunnel route so bound torrent sockets never go stale.
+        if vpn_st.state == VpnConnectionState::Connected {
+            let cur_key = (vpn_st.bind_address.clone(), self.vpn.reconnect_epoch());
+            if cur_key != self.last_vpn_session_key {
+                if self.last_vpn_session_key.0.is_some() || self.last_vpn_session_key.1 > 0 {
+                    let ip_label = cur_key.0.as_deref().unwrap_or("VPN");
+                    self.engine.invalidate_session(&format!(
+                        "VPN refreshed on {} (epoch {})",
+                        ip_label, cur_key.1
+                    ));
+                }
+                self.last_vpn_session_key = cur_key;
+            }
+        }
+        if let Some(retry_at) = self.vpn_recovery_retry_at {
+            if std::time::Instant::now() >= retry_at {
+                self.vpn_recovery_retry_at = None;
+                if self.data.settings.auto_download_enabled
+                    && !self.vpn.kill_switch_active()
+                    && !self.hunting
+                {
+                    append_log("hunt", "Running post-VPN-recovery auto-hunt retry");
+                    self.start_auto_hunt_internal(ctx, true);
+                }
+            }
         }
         while let Ok(ev) = self.engine_rx.try_recv() {
             match ev {
@@ -938,6 +970,16 @@ impl NightfeedApp {
                         });
                     }
                 }
+                EngineEvent::VpnEgressFailed { bind, reason } => {
+                    self.vpn
+                        .recover_stale_tunnel(&format!("egress failed on {}: {}", bind, reason));
+                    self.vpn_recovery_retry_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(20));
+                    self.set_toast(
+                        "VPN tunnel stalled — refreshing route & reconnecting…",
+                        true,
+                    );
+                }
                 EngineEvent::Rejected {
                     item,
                     reason,
@@ -945,7 +987,14 @@ impl NightfeedApp {
                     tried_hashes,
                     target,
                     quality,
+                    burn_hash,
                 } => {
+                    if !burn_hash {
+                        // Do not blacklist this torrent or cascade through remaining candidates
+                        // while the VPN tunnel is recovering — the 20s post-recovery retry will
+                        // re-queue it cleanly with a fresh session.
+                        continue;
+                    }
                     let tkey = match &target {
                         DownloadTarget::Episode {
                             show,

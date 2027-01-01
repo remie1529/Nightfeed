@@ -90,6 +90,15 @@ pub enum EngineEvent {
         tried_hashes: Vec<String>,
         target: DownloadTarget,
         quality: QualityRules,
+        /// False when the failure was caused by a broken/stale VPN tunnel rather than a bad
+        /// torrent — callers must NOT permanently blacklist the info_hash or cascade retries.
+        burn_hash: bool,
+    },
+    /// Emitted when a live VPN egress check fails during a download/metadata timeout so the
+    /// app can refresh the split-tunnel route / soft-restart OpenVPN and retry shortly after.
+    VpnEgressFailed {
+        bind: String,
+        reason: String,
     },
 }
 
@@ -159,6 +168,7 @@ struct SessionState {
     bound_device: Option<String>,
     /// Result of the last VPN egress probe (Ok(public_ip) / Err(reason)).
     egress: Option<std::result::Result<String, String>>,
+    last_egress_probe_at: Option<Instant>,
 }
 
 /// Same extra public trackers Nightfeed Electron appends to every magnet (minus wss://,
@@ -309,6 +319,7 @@ pub struct TorrentEngine {
     jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
     session_state: Arc<Mutex<SessionState>>,
     session_init_lock: Arc<tokio::sync::Mutex<()>>,
+    egress_probe_lock: Arc<tokio::sync::Mutex<()>>,
     download_slots: Arc<tokio::sync::Semaphore>,
     ev_tx: mpsc::UnboundedSender<EngineEvent>,
 }
@@ -691,8 +702,10 @@ impl TorrentEngine {
                 session: None,
                 bound_device: None,
                 egress: None,
+                last_egress_probe_at: None,
             })),
             session_init_lock: Arc::new(tokio::sync::Mutex::new(())),
+            egress_probe_lock: Arc::new(tokio::sync::Mutex::new(())),
             download_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             ev_tx,
         };
@@ -709,6 +722,26 @@ impl TorrentEngine {
             .map(|j| j.item.clone())
             .collect();
         let _ = self.ev_tx.send(EngineEvent::Updated(list));
+    }
+
+    /// Drop and cleanly stop the cached `librqbit` session (for example after an OpenVPN
+    /// soft-reconnect, IP change, or failed live VPN egress probe) so the next download builds
+    /// fresh TCP/UDP/DHT/uTP sockets bound to the active VPN interface.
+    pub fn invalidate_session(&self, reason: &str) {
+        let old = {
+            let mut g = self.session_state.lock().unwrap();
+            let prev = g.session.take();
+            g.bound_device = None;
+            g.egress = None;
+            g.last_egress_probe_at = None;
+            prev
+        };
+        if let Some(sess) = old {
+            append_log("download", &format!("Resetting librqbit session ({})", reason));
+            self.rt.spawn(async move {
+                sess.stop().await;
+            });
+        }
     }
 
     async fn get_or_create_session(
@@ -819,11 +852,18 @@ impl TorrentEngine {
                 effective_peer_limit
             ),
         );
-        {
+        let old_session = {
             let mut g = self.session_state.lock().unwrap();
-            g.session = Some(session.clone());
+            let prev = g.session.replace(session.clone());
             g.bound_device = bind_device.clone();
             g.egress = None;
+            g.last_egress_probe_at = None;
+            prev
+        };
+        if let Some(prev) = old_session {
+            self.rt.spawn(async move {
+                prev.stop().await;
+            });
         }
         if let Some(bind) = bind_device {
             let state = self.session_state.clone();
@@ -842,6 +882,7 @@ impl TorrentEngine {
                 let mut g = state.lock().unwrap();
                 if g.bound_device.as_deref() == Some(bind.as_str()) {
                     g.egress = Some(res);
+                    g.last_egress_probe_at = Some(Instant::now());
                 }
             });
         }
@@ -1033,7 +1074,10 @@ impl TorrentEngine {
             }
             engine.emit_snapshot();
 
-            let sess = match engine.get_or_create_session(&settings, bind_device).await {
+            let sess = match engine
+                .get_or_create_session(&settings, bind_device.clone())
+                .await
+            {
                 Ok(s) => s,
                 Err(e) => {
                     engine.mark_error(&id, format!("Session init failed: {}", e));
@@ -1076,17 +1120,53 @@ impl TorrentEngine {
                             e
                         ),
                     );
-                    engine.reject_and_try_next(&id, format!("Metadata failed: {}", e));
+                    engine.reject_and_try_next(&id, format!("Metadata failed: {}", e), true);
                     return;
                 }
                 Err(_) => {
-                    let egress = engine.session_state.lock().unwrap().egress.clone();
-                    let reason = match egress {
-                        Some(Err(e)) => format!("Timed out fetching torrent metadata — VPN egress failed: {e}"),
-                        _ => "Timed out fetching torrent metadata (no peers reachable)".to_string(),
-                    };
+                    // When VPN is bound, run a serialized live egress check right now instead of
+                    // trusting a hours-old startup probe: if OpenVPN soft-reconnected or lost its
+                    // TAP default route, reset the stale session & trigger VPN recovery without
+                    // burning this healthy torrent's info_hash.
+                    if let Some(ref bind) = bind_device {
+                        let live_res = {
+                            let _probe_guard = engine.egress_probe_lock.lock().await;
+                            let cached_fresh = {
+                                let g = engine.session_state.lock().unwrap();
+                                g.last_egress_probe_at
+                                    .filter(|t| t.elapsed() < Duration::from_secs(15))
+                                    .and_then(|_| g.egress.clone())
+                            };
+                            match cached_fresh {
+                                Some(res) => res,
+                                None => {
+                                    let res = probe_bound_egress(bind).await;
+                                    let mut g = engine.session_state.lock().unwrap();
+                                    g.egress = Some(res.clone());
+                                    g.last_egress_probe_at = Some(Instant::now());
+                                    res
+                                }
+                            }
+                        };
+                        if let Err(e) = live_res {
+                            let reason = format!(
+                                "Timed out fetching torrent metadata — live VPN egress check FAILED via {bind}: {e}"
+                            );
+                            append_log("download", &format!("{}: {}", item.name, reason));
+                            engine.invalidate_session("VPN egress failed during metadata fetch");
+                            let _ = engine.ev_tx.send(EngineEvent::VpnEgressFailed {
+                                bind: bind.clone(),
+                                reason: e,
+                            });
+                            engine.reject_and_try_next(&id, reason, false);
+                            return;
+                        }
+                    }
+
+                    let reason =
+                        "Timed out fetching torrent metadata (no peers reachable)".to_string();
                     append_log("download", &format!("{}: {}", item.name, reason));
-                    engine.reject_and_try_next(&id, reason);
+                    engine.reject_and_try_next(&id, reason, true);
                     return;
                 }
             };
@@ -1111,7 +1191,7 @@ impl TorrentEngine {
             let has_video = files.iter().any(|(_, n, _)| is_valid_video(n));
             let has_bad = files.iter().any(|(_, n, _)| is_bad_exec(n));
             if !has_video || (has_bad && files.iter().all(|(_, n, _)| !is_valid_video(n))) {
-                engine.reject_and_try_next(&id, "Rejected non-video / executable payload".into());
+                engine.reject_and_try_next(&id, "Rejected non-video / executable payload".into(), true);
                 return;
             }
 
@@ -1143,7 +1223,7 @@ impl TorrentEngine {
                             torrent_name, season, episode
                         );
                         append_log("download", &format!("Pre-download reject at 0%: {}", reason));
-                        engine.reject_and_try_next(&id, reason);
+                        engine.reject_and_try_next(&id, reason, true);
                         return;
                     } else {
                         files
@@ -1173,7 +1253,7 @@ impl TorrentEngine {
             };
 
             let Some((best_idx, best_rel, best_len)) = best else {
-                engine.reject_and_try_next(&id, "No playable video file found in torrent".into());
+                engine.reject_and_try_next(&id, "No playable video file found in torrent".into(), true);
                 return;
             };
 
@@ -1187,7 +1267,7 @@ impl TorrentEngine {
                         "download",
                         &format!("Pre-download reject at 0%: {} ({})", torrent_name, reason),
                     );
-                    engine.reject_and_try_next(&id, reason);
+                    engine.reject_and_try_next(&id, reason, true);
                     return;
                 }
             }
@@ -1272,7 +1352,7 @@ impl TorrentEngine {
                     engine.mark_error(&id, "Torrent did not start".into());
                 }
                 Err(e) => {
-                    engine.reject_and_try_next(&id, format!("Download start failed: {}", e));
+                    engine.reject_and_try_next(&id, format!("Download start failed: {}", e), true);
                 }
             }
         });
@@ -1291,14 +1371,14 @@ impl TorrentEngine {
         self.emit_snapshot();
     }
 
-    fn reject_and_try_next(&self, id: &str, reason: String) {
+    fn reject_and_try_next(&self, id: &str, reason: String, burn_hash: bool) {
         let removed = self.jobs.lock().unwrap().remove(id);
         self.emit_snapshot();
         if let Some(mut job) = removed {
             // Release librqbit handle before deleting files on Windows.
             job.handle = None;
             let mut tried = job.item.tried_info_hashes.clone();
-            if !job.item.info_hash.is_empty() && !tried.contains(&job.item.info_hash) {
+            if burn_hash && !job.item.info_hash.is_empty() && !tried.contains(&job.item.info_hash) {
                 tried.push(job.item.info_hash.clone());
             }
             let sess = self.session_state.lock().unwrap().session.clone();
@@ -1317,6 +1397,7 @@ impl TorrentEngine {
                 tried_hashes: tried,
                 target: job.target,
                 quality: job.quality,
+                burn_hash,
             });
         }
     }
@@ -1592,6 +1673,7 @@ impl TorrentEngine {
                                 tried_hashes: tried,
                                 target: job.target,
                                 quality: job.quality,
+                                burn_hash: true,
                             });
                         });
                         changed = true;
@@ -1819,6 +1901,7 @@ impl TorrentEngine {
                                     tried_hashes,
                                     target,
                                     quality,
+                                    burn_hash: true,
                                 });
                             }
                             FinalizeOutcome::Failed => {}

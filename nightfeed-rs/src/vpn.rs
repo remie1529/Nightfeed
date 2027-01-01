@@ -633,8 +633,60 @@ fn parse_ip_from_log(text: &str) -> Option<String> {
 }
 
 fn log_indicates_connected(text: &str) -> bool {
-    text.contains("Initialization Sequence Completed")
-        || text.contains("CONNECTED,SUCCESS,")
+    count_connected_events(text) > 0
+}
+
+fn count_connected_events(text: &str) -> usize {
+    text.lines()
+        .filter(|line| {
+            line.contains("Initialization Sequence Completed")
+                || line.contains("CONNECTED,SUCCESS,")
+        })
+        .count()
+}
+
+/// Pure-Rust, zero-subprocess lookup of the live IPv4 address currently assigned to a
+/// Windows network adapter (e.g. "OpenVPN TAP-Windows6"). Used to detect IP changes after
+/// an OpenVPN `ping-restart` / `SIGUSR1` without spawning PowerShell.
+#[cfg(windows)]
+fn live_adapter_ipv4(adapter_name: Option<&str>, if_index: Option<u32>) -> Option<String> {
+    use librqbit_dualstack_sockets::BindDevice;
+    if let Some(name) = adapter_name.filter(|s| !s.trim().is_empty()) {
+        if let Ok(bd) = BindDevice::new_from_name(name) {
+            if let Some(v4) = bd.ipv4() {
+                let s = v4.to_string();
+                if is_usable_vpn_ip(&s) {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    if let Some(idx) = if_index.filter(|&i| i > 0) {
+        if let Ok(bd) = BindDevice::new_from_name(&idx.to_string()) {
+            if let Some(v4) = bd.ipv4() {
+                let s = v4.to_string();
+                if is_usable_vpn_ip(&s) {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn live_adapter_ipv4(_adapter_name: Option<&str>, _if_index: Option<u32>) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn ip_is_live_on_any_adapter(ip: &str) -> bool {
+    librqbit_dualstack_sockets::BindDevice::new_from_name(ip).is_ok()
+}
+
+#[cfg(not(windows))]
+fn ip_is_live_on_any_adapter(_ip: &str) -> bool {
+    true
 }
 
 /// Resolve Windows interface index + friendly adapter name (for `librqbit` `bind_device_name`)
@@ -794,10 +846,10 @@ fn generate_mgmt_password() -> String {
     hex::encode(bytes)
 }
 
-/// Sends `signal SIGTERM` over OpenVPN's local TCP management interface.
-/// This cleanly shuts down OpenVPN even when spawned as SYSTEM by OpenVPNServiceInteractive
-/// (where a non-admin `taskkill` would fail with Access Denied and leak zombie tunnels).
-fn send_management_sigterm(port: u16, password: &str) -> bool {
+/// Sends `signal <sig>` over OpenVPN's local TCP management interface.
+/// Used for clean shutdown (`SIGTERM`) and in-place soft-reconnect (`SIGUSR1`) even when
+/// OpenVPN was spawned as SYSTEM by OpenVPNServiceInteractive.
+fn send_management_signal(port: u16, password: &str, signal: &str) -> bool {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) else {
         return false;
@@ -848,13 +900,24 @@ fn send_management_sigterm(port: u16, password: &str) -> bool {
         }
     }
 
-    if stream.write_all(b"signal SIGTERM\r\n").is_err() {
+    if stream
+        .write_all(format!("signal {}\r\n", signal).as_bytes())
+        .is_err()
+    {
         return false;
     }
     let _ = stream.flush();
     let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
     let _ = stream.read(&mut buf);
     true
+}
+
+fn send_management_sigterm(port: u16, password: &str) -> bool {
+    send_management_signal(port, password, "SIGTERM")
+}
+
+fn send_management_sigusr1(port: u16, password: &str) -> bool {
+    send_management_signal(port, password, "SIGUSR1")
 }
 
 fn stop_openvpn_gracefully(mgmt: Option<(u16, String)>, pid: Option<u32>) {
@@ -1034,7 +1097,12 @@ struct VpnInner {
     status: VpnStatus,
     pid: Option<u32>,
     mgmt: Option<(u16, String)>,
+    log_path: Option<PathBuf>,
     generation: u64,
+    /// Bumped whenever the VPN connects, soft-reconnects (`ping-restart`), changes IP, or
+    /// refreshes its split-tunnel route so `TorrentEngine` rebuilds stale bound sockets.
+    reconnect_epoch: u64,
+    last_recovery_at: Option<std::time::Instant>,
 }
 
 impl VpnManager {
@@ -1071,7 +1139,10 @@ impl VpnManager {
                 status: st,
                 pid: None,
                 mgmt: None,
+                log_path: None,
                 generation: 0,
+                reconnect_epoch: 0,
+                last_recovery_at: None,
             })),
             rt,
         }
@@ -1093,6 +1164,159 @@ impl VpnManager {
 
     pub fn status(&self) -> VpnStatus {
         self.inner.lock().unwrap().status.clone()
+    }
+
+    pub fn reconnect_epoch(&self) -> u64 {
+        self.inner.lock().unwrap().reconnect_epoch
+    }
+
+    /// Called when live torrent VPN egress fails on a supposedly-connected tunnel:
+    /// 1. Re-checks the live TAP adapter IP & split-tunnel default route (fixing route loss or
+    ///    IP drift after an OpenVPN `ping-restart` / network hiccup).
+    /// 2. Re-probes VPN egress; if the tunnel itself is wedged, sends `SIGUSR1` to OpenVPN's
+    ///    local management port so OpenVPN cleanly re-establishes the tunnel in ~3 seconds
+    ///    with zero UAC prompts.
+    pub fn recover_stale_tunnel(&self, reason: &str) {
+        let (gen, ip_opt, dev_opt, if_opt, log_opt, mgmt_opt) = {
+            let mut g = self.inner.lock().unwrap();
+            if g.status.state != VpnConnectionState::Connected {
+                return;
+            }
+            if let Some(last) = g.last_recovery_at {
+                if last.elapsed().as_secs() < 45 {
+                    return;
+                }
+            }
+            g.last_recovery_at = Some(std::time::Instant::now());
+            (
+                g.generation,
+                g.status.bind_address.clone(),
+                g.status.bind_device_name.clone(),
+                g.status.bind_if_index,
+                g.log_path.clone(),
+                g.mgmt.clone(),
+            )
+        };
+
+        let inner = self.inner.clone();
+        let reason_s = reason.to_string();
+        self.rt.spawn(async move {
+            append_log("vpn", &format!("Starting VPN tunnel recovery ({})", reason_s));
+
+            let log_txt = log_opt
+                .as_ref()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .unwrap_or_default();
+            let log_ip = parse_ip_from_log(&log_txt);
+            let log_gw = parse_gateway_from_log(&log_txt);
+
+            let live_ip = {
+                let dev_c = dev_opt.clone();
+                tokio::task::spawn_blocking(move || live_adapter_ipv4(dev_c.as_deref(), if_opt))
+                    .await
+                    .ok()
+                    .flatten()
+            };
+
+            let target_ip = live_ip
+                .or(log_ip)
+                .or(ip_opt.clone());
+
+            if let Some(ip_str) = target_ip {
+                let ip_c = ip_str.clone();
+                let gw_c = log_gw.clone();
+                let (new_idx, new_dev, route_ok_before) = tokio::task::spawn_blocking(move || {
+                    let (idx, dev) = windows_adapter_for_ip(&ip_c);
+                    let ok_before = idx
+                        .map(|i| split_tunnel_already_ok(i, gw_c.as_deref()))
+                        .unwrap_or(false);
+                    if !ok_before {
+                        apply_windows_split_tunnel(&ip_c, gw_c.as_deref());
+                    }
+                    (idx, dev, ok_before)
+                })
+                .await
+                .unwrap_or((if_opt, dev_opt.clone(), false));
+
+                let ip_changed = ip_opt.as_deref() != Some(ip_str.as_str());
+                if !route_ok_before || ip_changed {
+                    append_log(
+                        "vpn",
+                        &format!(
+                            "VPN recovery: re-applied split-tunnel route for {} (if {:?}, ip_changed={}, route_was_ok={})",
+                            ip_str, new_idx, ip_changed, route_ok_before
+                        ),
+                    );
+                    {
+                        let mut g = inner.lock().unwrap();
+                        if g.generation != gen {
+                            return;
+                        }
+                        g.status.bind_address = Some(ip_str.clone());
+                        if new_idx.is_some() {
+                            g.status.bind_if_index = new_idx;
+                        }
+                        if new_dev.is_some() {
+                            g.status.bind_device_name = new_dev.clone();
+                        }
+                        g.status.last_error = None;
+                        g.status.message = match &g.status.bind_device_name {
+                            Some(d) => format!("Connected — {} ({})", ip_str, d),
+                            None => format!("Connected — {}", ip_str),
+                        };
+                        g.reconnect_epoch = g.reconnect_epoch.wrapping_add(1);
+                    }
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+
+                // Verify whether egress is now working on the refreshed route/IP
+                match crate::torrent_engine::probe_bound_egress(&ip_str).await {
+                    Ok(pub_ip) => {
+                        append_log(
+                            "vpn",
+                            &format!("VPN recovery succeeded — egress healthy via {}: {}", ip_str, pub_ip),
+                        );
+                        let mut g = inner.lock().unwrap();
+                        if g.generation == gen {
+                            g.status.last_error = None;
+                            g.reconnect_epoch = g.reconnect_epoch.wrapping_add(1);
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        append_log(
+                            "vpn",
+                            &format!("VPN recovery: egress still unreachable via {} ({})", ip_str, e),
+                        );
+                    }
+                }
+            }
+
+            // Tunnel is wedged even with valid local routing — trigger clean OpenVPN soft-restart
+            // via management port `SIGUSR1` (re-handshakes in ~3s without restarting the process).
+            if let Some((port, pw)) = mgmt_opt {
+                let sent = tokio::task::spawn_blocking(move || send_management_sigusr1(port, &pw))
+                    .await
+                    .unwrap_or(false);
+                if sent {
+                    append_log(
+                        "vpn",
+                        &format!(
+                            "VPN recovery: sent SIGUSR1 to OpenVPN management port {} — awaiting fresh tunnel",
+                            port
+                        ),
+                    );
+                } else {
+                    append_log(
+                        "vpn",
+                        &format!(
+                            "VPN recovery: could not reach OpenVPN management port {}",
+                            port
+                        ),
+                    );
+                }
+            }
+        });
     }
 
     pub fn kill_switch_active(&self) -> bool {
@@ -1315,8 +1539,13 @@ impl VpnManager {
             save_mgmt_state(mgmt_port, &mgmt_pw, Some(pid));
             append_log("vpn", &format!("OpenVPN started (PID {}, mgmt 127.0.0.1:{})", pid, mgmt_port));
 
-            // Poll ovpn.log for up to 45s until connected, then monitor liveness.
+            // Poll ovpn.log for up to 45s until connected, then monitor liveness + soft-reconnects.
             let started = std::time::Instant::now();
+            let mut connected_events: usize = 0;
+            let mut active_ip: Option<String> = None;
+            let mut active_gw: Option<String> = None;
+            let mut active_dev_name: Option<String> = None;
+            let mut active_if_idx: Option<u32> = None;
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(750)).await;
                 let (still_same, current_state) = {
@@ -1365,8 +1594,15 @@ impl VpnManager {
                                 ),
                             );
                         }
+                        connected_events = count_connected_events(&log_txt).max(1);
+                        active_ip = ip.clone();
+                        active_gw = gw.clone();
+                        active_dev_name = dev_name.clone();
+                        active_if_idx = if_idx;
                         let mut g = inner.lock().unwrap();
                         if g.generation == gen {
+                            g.log_path = Some(log_p.clone());
+                            g.reconnect_epoch = g.reconnect_epoch.wrapping_add(1);
                             g.status.state = VpnConnectionState::Connected;
                             g.status.bind_address = ip.clone();
                             g.status.bind_if_index = if_idx;
@@ -1413,9 +1649,116 @@ impl VpnManager {
                             } else {
                                 "OpenVPN exited".into()
                             };
+                            append_log("vpn", &g.status.message);
                         }
                         return;
                     }
+
+                    // Detect OpenVPN internal soft-reconnects (`ping-restart` / `SIGUSR1`) and
+                    // live TAP IPv4 drift: the OpenVPN PID stays alive, but the TAP IP and/or
+                    // ActiveStore 0.0.0.0/0 route get reset, breaking any existing bound torrent
+                    // session until we refresh split-tunnel routing and bump `reconnect_epoch`.
+                    let cur_events = count_connected_events(&log_txt);
+                    let log_ip = parse_ip_from_log(&log_txt);
+                    let log_gw = parse_gateway_from_log(&log_txt);
+                    let live_ip = {
+                        let dev_c = active_dev_name.clone();
+                        let idx_c = active_if_idx;
+                        let cur_ip_c = active_ip.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Some(ref ip_s) = cur_ip_c {
+                                if ip_is_live_on_any_adapter(ip_s) {
+                                    return Some(ip_s.clone());
+                                }
+                            }
+                            live_adapter_ipv4(dev_c.as_deref(), idx_c)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    };
+
+                    let effective_ip = live_ip
+                        .as_ref()
+                        .filter(|lip| Some(lip.as_str()) != active_ip.as_deref())
+                        .cloned()
+                        .or_else(|| log_ip.clone())
+                        .or_else(|| live_ip.clone());
+
+                    let soft_reconnected = cur_events > connected_events;
+                    let ip_changed = effective_ip.is_some() && effective_ip != active_ip;
+                    let gw_changed = log_gw.is_some() && log_gw != active_gw;
+
+                    if soft_reconnected || ip_changed || gw_changed {
+                        let _ = fs::write(ovpn_log_path(), &log_txt);
+                        if let Some(new_ip) = effective_ip.clone() {
+                            if ip_changed {
+                                append_log(
+                                    "vpn",
+                                    &format!(
+                                        "OpenVPN soft-reconnected: IP changed {} -> {} (gw={:?}) — refreshing split-tunnel route",
+                                        active_ip.as_deref().unwrap_or("none"),
+                                        new_ip,
+                                        log_gw
+                                    ),
+                                );
+                            } else {
+                                append_log(
+                                    "vpn",
+                                    &format!(
+                                        "OpenVPN soft-reconnected (ping-restart) on {} (gw={:?}) — re-verifying split-tunnel route",
+                                        new_ip,
+                                        log_gw
+                                    ),
+                                );
+                            }
+
+                            let ip_clone = new_ip.clone();
+                            let gw_clone = log_gw.clone();
+                            let (new_idx, new_dev) = tokio::task::spawn_blocking(move || {
+                                apply_windows_split_tunnel(&ip_clone, gw_clone.as_deref());
+                                windows_adapter_for_ip(&ip_clone)
+                            })
+                            .await
+                            .unwrap_or((active_if_idx, active_dev_name.clone()));
+
+                            connected_events = cur_events.max(connected_events);
+                            active_ip = Some(new_ip.clone());
+                            if log_gw.is_some() {
+                                active_gw = log_gw.clone();
+                            }
+                            if new_idx.is_some() {
+                                active_if_idx = new_idx;
+                            }
+                            if new_dev.is_some() {
+                                active_dev_name = new_dev.clone();
+                            }
+
+                            let mut g = inner.lock().unwrap();
+                            if g.generation == gen {
+                                g.reconnect_epoch = g.reconnect_epoch.wrapping_add(1);
+                                g.status.bind_address = Some(new_ip.clone());
+                                g.status.bind_if_index = active_if_idx;
+                                g.status.bind_device_name = active_dev_name.clone();
+                                g.status.last_error = None;
+                                g.status.message = match &active_dev_name {
+                                    Some(d) => format!("Connected — {} ({})", new_ip, d),
+                                    None => format!("Connected — {}", new_ip),
+                                };
+                                drop(g);
+                                if let Some(idx) = active_if_idx {
+                                    let inner2 = inner.clone();
+                                    let log_p2 = log_p.clone();
+                                    tokio::spawn(split_tunnel_watchdog(
+                                        inner2, gen, new_ip, idx, log_p2,
+                                    ));
+                                }
+                            }
+                        } else {
+                            connected_events = cur_events.max(connected_events);
+                        }
+                    }
+
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 } else {
                     return;
@@ -1542,6 +1885,58 @@ mod tests {
         });
 
         assert!(send_management_sigterm(port, expected_pw));
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn detects_openvpn_soft_reconnect_and_latest_ip_and_gateway() {
+        let log_v1 = "\
+2027-01-01 09:30:00 PUSH: Received control message: 'PUSH_REPLY,route-gateway 10.153.192.1,ifconfig 10.153.194.21 255.255.192.0'
+2027-01-01 09:30:05 Initialization Sequence Completed
+";
+        assert_eq!(count_connected_events(log_v1), 1);
+        assert_eq!(parse_ip_from_log(log_v1).as_deref(), Some("10.153.194.21"));
+        assert_eq!(
+            parse_gateway_from_log(log_v1).as_deref(),
+            Some("10.153.192.1")
+        );
+
+        let log_v2 = format!(
+            "{}\
+2027-01-01 12:25:30 [Server] Inactivity timeout (--ping-restart), restarting
+2027-01-01 12:25:35 PUSH: Received control message: 'PUSH_REPLY,route-gateway 10.84.192.1,ifconfig 10.84.193.77 255.255.192.0'
+2027-01-01 12:25:40 Initialization Sequence Completed
+",
+            log_v1
+        );
+        assert_eq!(count_connected_events(&log_v2), 2);
+        assert_eq!(parse_ip_from_log(&log_v2).as_deref(), Some("10.84.193.77"));
+        assert_eq!(
+            parse_gateway_from_log(&log_v2).as_deref(),
+            Some("10.84.192.1")
+        );
+    }
+
+    #[test]
+    fn management_sigusr1_authenticates_and_sends_soft_restart() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_pw = "abcdef0123456789abcdef0123456789";
+
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+            sock.write_all(b"ENTER PASSWORD:").unwrap();
+            let mut buf = [0u8; 256];
+            let n = sock.read(&mut buf).unwrap();
+            assert_eq!(String::from_utf8_lossy(&buf[..n]).trim(), expected_pw);
+            sock.write_all(b"SUCCESS: password is correct\r\n").unwrap();
+            let n2 = sock.read(&mut buf).unwrap();
+            assert_eq!(String::from_utf8_lossy(&buf[..n2]).trim(), "signal SIGUSR1");
+            sock.write_all(b"SUCCESS: signal SIGUSR1 thrown\r\n").unwrap();
+        });
+
+        assert!(send_management_sigusr1(port, expected_pw));
         srv.join().unwrap();
     }
 }
