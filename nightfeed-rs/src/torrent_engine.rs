@@ -154,7 +154,9 @@ struct ActiveJob {
     settings: AppSettings,
     candidates: Vec<TorrentCandidate>,
     work_dir: PathBuf,
+    selected_file_idx: Option<usize>,
     selected_file_rel: Option<String>,
+    cached_torrent_bytes: Option<Vec<u8>>,
     source_torrent_file: Option<PathBuf>,
     last_progress_bytes: u64,
     last_fetched_bytes: u64,
@@ -319,6 +321,7 @@ pub struct TorrentEngine {
     jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
     session_state: Arc<Mutex<SessionState>>,
     session_init_lock: Arc<tokio::sync::Mutex<()>>,
+    rebind_lock: Arc<tokio::sync::Mutex<()>>,
     egress_probe_lock: Arc<tokio::sync::Mutex<()>>,
     download_slots: Arc<tokio::sync::Semaphore>,
     ev_tx: mpsc::UnboundedSender<EngineEvent>,
@@ -705,6 +708,7 @@ impl TorrentEngine {
                 last_egress_probe_at: None,
             })),
             session_init_lock: Arc::new(tokio::sync::Mutex::new(())),
+            rebind_lock: Arc::new(tokio::sync::Mutex::new(())),
             egress_probe_lock: Arc::new(tokio::sync::Mutex::new(())),
             download_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             ev_tx,
@@ -724,9 +728,8 @@ impl TorrentEngine {
         let _ = self.ev_tx.send(EngineEvent::Updated(list));
     }
 
-    /// Drop and cleanly stop the cached `librqbit` session (for example after an OpenVPN
-    /// soft-reconnect, IP change, or failed live VPN egress probe) so the next download builds
-    /// fresh TCP/UDP/DHT/uTP sockets bound to the active VPN interface.
+    /// Drop and cleanly stop the cached `librqbit` session (for example after a failed live
+    /// VPN egress probe) so the next download builds fresh sockets bound to the active VPN.
     pub fn invalidate_session(&self, reason: &str) {
         let old = {
             let mut g = self.session_state.lock().unwrap();
@@ -742,6 +745,196 @@ impl TorrentEngine {
                 sess.stop().await;
             });
         }
+    }
+
+    /// Gracefully rebuild the `librqbit` session on a new/refreshed VPN IP and seamlessly
+    /// re-attach every active or paused download so in-flight transfers automatically resume
+    /// where they left off after an internet drop / OpenVPN soft-reconnect.
+    pub fn rebind_session(
+        &self,
+        settings: AppSettings,
+        new_bind_device: Option<String>,
+        reason: &str,
+    ) {
+        let engine = self.clone();
+        let reason_s = reason.to_string();
+        self.rt.spawn(async move {
+            let _rebind_guard = engine.rebind_lock.lock().await;
+
+            // Give NightfeedSplitTunnel a brief moment to finish applying the new TAP default route
+            // before opening bound sockets and re-attaching active downloads.
+            if new_bind_device.is_some() {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+
+            struct RebindSpec {
+                id: String,
+                name: String,
+                magnet: String,
+                cached_torrent_bytes: Option<Vec<u8>>,
+                selected_file_idx: Option<usize>,
+                work_dir: PathBuf,
+                settings: AppSettings,
+                keep_paused: bool,
+                progress_pct: f64,
+            }
+
+            let specs: Vec<RebindSpec> = {
+                let mut g = engine.jobs.lock().unwrap();
+                let mut out = Vec::new();
+                for (id, job) in g.iter_mut() {
+                    if job.handle.is_none() {
+                        continue;
+                    }
+                    let kill_switch_paused = job.item.status == "paused"
+                        && job.item.error.as_deref() == Some("VPN kill switch");
+                    let should_be_live = job.item.status == "downloading" || kill_switch_paused;
+                    let keep_paused = !should_be_live;
+                    if !should_be_live && job.item.status != "paused" {
+                        continue;
+                    }
+                    // Detach handle before stopping the old session so Windows releases file locks.
+                    job.handle = None;
+                    job.rqbit_id = None;
+                    if should_be_live {
+                        job.item.download_speed = 0.0;
+                        job.item.upload_speed = 0.0;
+                        job.item.num_peers = 0;
+                        job.item.num_seeders = 0;
+                        job.item.error = None;
+                    }
+                    out.push(RebindSpec {
+                        id: id.clone(),
+                        name: job.item.name.clone(),
+                        magnet: job.item.magnet.clone(),
+                        cached_torrent_bytes: job.cached_torrent_bytes.clone(),
+                        selected_file_idx: job.selected_file_idx,
+                        work_dir: job.work_dir.clone(),
+                        settings: job.settings.clone(),
+                        keep_paused,
+                        progress_pct: job.item.progress * 100.0,
+                    });
+                }
+                out
+            };
+
+            let old = {
+                let mut g = engine.session_state.lock().unwrap();
+                let prev = g.session.take();
+                g.bound_device = None;
+                g.egress = None;
+                g.last_egress_probe_at = None;
+                prev
+            };
+            if let Some(sess) = old {
+                append_log(
+                    "download",
+                    &format!(
+                        "Resetting librqbit session ({}) — migrating {} active/paused download(s)",
+                        reason_s,
+                        specs.len()
+                    ),
+                );
+                sess.stop().await;
+                if !specs.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+            }
+
+            if specs.is_empty() {
+                return;
+            }
+
+            let sess = match engine
+                .get_or_create_session(&settings, new_bind_device.clone())
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    append_log(
+                        "download",
+                        &format!("Could not rebuild librqbit session after VPN refresh: {}", e),
+                    );
+                    for spec in specs {
+                        engine.mark_error(&spec.id, format!("Session rebind failed: {}", e));
+                    }
+                    return;
+                }
+            };
+
+            for spec in specs {
+                if !engine.jobs.lock().unwrap().contains_key(&spec.id) {
+                    continue;
+                }
+                let peer_limit = ((spec.settings.max_connections as usize).saturating_mul(3))
+                    .clamp(150, 400);
+                let add_opts = AddTorrentOptions {
+                    only_files: spec.selected_file_idx.map(|i| vec![i]),
+                    overwrite: true,
+                    paused: spec.keep_paused,
+                    output_folder: Some(spec.work_dir.to_string_lossy().to_string()),
+                    peer_limit: Some(peer_limit),
+                    ..Default::default()
+                };
+                let add_input = match spec.cached_torrent_bytes {
+                    Some(bytes) if !bytes.is_empty() => AddTorrent::from_bytes(bytes),
+                    _ => AddTorrent::from_url(&spec.magnet),
+                };
+                match tokio::time::timeout(
+                    Duration::from_secs(60),
+                    sess.add_torrent(add_input, Some(add_opts)),
+                )
+                .await
+                {
+                    Ok(Ok(AddTorrentResponse::Added(rq_id, handle)))
+                    | Ok(Ok(AddTorrentResponse::AlreadyManaged(rq_id, handle))) => {
+                        let now = Instant::now();
+                        {
+                            let mut g = engine.jobs.lock().unwrap();
+                            if let Some(job) = g.get_mut(&spec.id) {
+                                job.rqbit_id = Some(rq_id);
+                                job.handle = Some(handle);
+                                job.item.status = if spec.keep_paused {
+                                    "paused".into()
+                                } else {
+                                    "downloading".into()
+                                };
+                                job.item.error = None;
+                                job.last_progress_at = now;
+                                job.last_stats_log = now;
+                            }
+                        }
+                        append_log(
+                            "download",
+                            &format!(
+                                "Re-attached download to refreshed VPN session: {} ({:.1}%, {})",
+                                spec.name,
+                                spec.progress_pct,
+                                if spec.keep_paused { "paused" } else { "resuming" }
+                            ),
+                        );
+                    }
+                    Ok(Ok(AddTorrentResponse::ListOnly(_))) => {
+                        engine.mark_error(&spec.id, "Could not resume torrent after VPN reconnect".into());
+                    }
+                    Ok(Err(e)) => {
+                        append_log(
+                            "download",
+                            &format!("Failed to re-attach {} after VPN refresh: {}", spec.name, e),
+                        );
+                        engine.mark_error(&spec.id, format!("Resume after VPN reconnect failed: {}", e));
+                    }
+                    Err(_) => {
+                        append_log(
+                            "download",
+                            &format!("Timed out re-attaching {} after VPN refresh", spec.name),
+                        );
+                        engine.mark_error(&spec.id, "Timed out resuming after VPN reconnect".into());
+                    }
+                }
+            }
+            engine.emit_snapshot();
+        });
     }
 
     async fn get_or_create_session(
@@ -1089,7 +1282,9 @@ impl TorrentEngine {
                     settings: settings.clone(),
                     candidates: req.candidates.clone(),
                     work_dir: work_dir.clone(),
+                    selected_file_idx: None,
                     selected_file_rel: None,
+                    cached_torrent_bytes: req.torrent_bytes.clone(),
                     source_torrent_file: req.source_torrent_file.clone(),
                     last_progress_bytes: 0,
                     last_fetched_bytes: 0,
@@ -1155,16 +1350,29 @@ impl TorrentEngine {
                     return;
                 }
                 Ok(Err(e)) => {
+                    let err_str = e.to_string();
+                    let session_changed = {
+                        let g = engine.session_state.lock().unwrap();
+                        g.bound_device != bind_device
+                    };
+                    let is_session_reset = session_changed
+                        || err_str.to_ascii_lowercase().contains("cancel")
+                        || err_str.to_ascii_lowercase().contains("stopped");
                     append_log(
                         "download",
                         &format!(
-                            "Metadata failed for {} after {:.1}s: {}",
+                            "Metadata failed for {} after {:.1}s: {}{}",
                             item.name,
                             meta_started.elapsed().as_secs_f64(),
-                            e
+                            err_str,
+                            if is_session_reset { " (session reset — hash preserved)" } else { "" }
                         ),
                     );
-                    engine.reject_and_try_next(&id, format!("Metadata failed: {}", e), true);
+                    engine.reject_and_try_next(
+                        &id,
+                        format!("Metadata failed: {}", err_str),
+                        !is_session_reset,
+                    );
                     return;
                 }
                 Err(_) => {
@@ -1350,6 +1558,11 @@ impl TorrentEngine {
                 ..Default::default()
             };
 
+            let stored_bytes: Option<Vec<u8>> = if !cached_torrent_bytes.is_empty() {
+                Some(cached_torrent_bytes.to_vec())
+            } else {
+                req.torrent_bytes.clone()
+            };
             let add_input = if !cached_torrent_bytes.is_empty() {
                 AddTorrent::from_bytes(cached_torrent_bytes)
             } else if let Some(ref bytes) = req.torrent_bytes {
@@ -1380,7 +1593,11 @@ impl TorrentEngine {
                         if let Some(job) = g.get_mut(&id) {
                             job.rqbit_id = Some(rq_id);
                             job.handle = Some(handle);
+                            job.selected_file_idx = Some(best_idx);
                             job.selected_file_rel = Some(best_rel);
+                            if stored_bytes.is_some() {
+                                job.cached_torrent_bytes = stored_bytes;
+                            }
                             job.item.name = torrent_name;
                             job.item.status = "downloading".into();
                             job.last_progress_bytes = 0;

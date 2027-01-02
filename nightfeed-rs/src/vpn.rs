@@ -1546,6 +1546,7 @@ impl VpnManager {
             let mut active_gw: Option<String> = None;
             let mut active_dev_name: Option<String> = None;
             let mut active_if_idx: Option<u32> = None;
+            let mut last_ip_refresh: Option<(String, std::time::Instant)> = None;
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(750)).await;
                 let (still_same, current_state) = {
@@ -1692,6 +1693,21 @@ impl VpnManager {
                     if soft_reconnected || ip_changed || gw_changed {
                         let _ = fs::write(ovpn_log_path(), &log_txt);
                         if let Some(new_ip) = effective_ip.clone() {
+                            // OpenVPN often updates the TAP DHCP IP a few seconds BEFORE it
+                            // logs `Initialization Sequence Completed`. Skip a duplicate session
+                            // reset when the log event arrives right after an IP-change refresh
+                            // for the exact same IP.
+                            let duplicate_same_ip_event = !ip_changed
+                                && !gw_changed
+                                && last_ip_refresh.as_ref().map_or(false, |(lip, at)| {
+                                    lip == &new_ip && at.elapsed().as_secs() < 25
+                                });
+                            if duplicate_same_ip_event {
+                                connected_events = cur_events.max(connected_events);
+                                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                                continue;
+                            }
+
                             if ip_changed {
                                 append_log(
                                     "vpn",
@@ -1724,6 +1740,7 @@ impl VpnManager {
 
                             connected_events = cur_events.max(connected_events);
                             active_ip = Some(new_ip.clone());
+                            last_ip_refresh = Some((new_ip.clone(), std::time::Instant::now()));
                             if log_gw.is_some() {
                                 active_gw = log_gw.clone();
                             }

@@ -822,17 +822,23 @@ impl NightfeedApp {
         if self.vpn.kill_switch_active() {
             self.engine.pause_all_for_kill_switch();
         }
-        // Invalidate any cached librqbit session whenever OpenVPN soft-reconnects, changes
-        // IP, or refreshes its split-tunnel route so bound torrent sockets never go stale.
+        // Rebuild the librqbit session and seamlessly re-attach active downloads whenever
+        // OpenVPN soft-reconnects, changes IP, or refreshes its split-tunnel route so in-flight
+        // transfers automatically resume on the new VPN IP instead of stalling in `state=paused`.
         if vpn_st.state == VpnConnectionState::Connected {
             let cur_key = (vpn_st.bind_address.clone(), self.vpn.reconnect_epoch());
             if cur_key != self.last_vpn_session_key {
                 if self.last_vpn_session_key.0.is_some() || self.last_vpn_session_key.1 > 0 {
-                    let ip_label = cur_key.0.as_deref().unwrap_or("VPN");
-                    self.engine.invalidate_session(&format!(
-                        "VPN refreshed on {} (epoch {})",
-                        ip_label, cur_key.1
-                    ));
+                    let bind_dev = vpn_st
+                        .bind_address
+                        .clone()
+                        .or_else(|| vpn_st.bind_device_name.clone());
+                    let ip_label = bind_dev.as_deref().unwrap_or("VPN");
+                    self.engine.rebind_session(
+                        self.data.settings.clone(),
+                        bind_dev.clone(),
+                        &format!("VPN refreshed on {} (epoch {})", ip_label, cur_key.1),
+                    );
                 }
                 self.last_vpn_session_key = cur_key;
             }
