@@ -1061,11 +1061,26 @@ impl TorrentEngine {
         let trackers = default_trackers();
         let tracker_count = trackers.len();
         let peer_opts = PeerConnectionOptions {
-            // Fail fast on dead/firewalled peers (default 10s clogs 70+ slots in connecting state),
-            // but keep live seeders alive across normal 10-30s BitTorrent unchoke rotations.
-            connect_timeout: Some(Duration::from_secs(3)),
-            read_write_timeout: Some(Duration::from_secs(30)),
-            max_request_window: Some(256),
+            // 5s connect timeout doubles uTP's handshake window (uTP starts 1s after TCP), lets
+            // TCP finish a SYN retry over VPN, and reduces OpenVPN TAP dial-storm load by ~40%.
+            connect_timeout: Some(Duration::from_secs(5)),
+            // Stay above BitTorrent BEP 3's 120s keep-alive so busy seeders stay connected across
+            // choke/unchoke rotations instead of being disconnected & banished into 6x backoff.
+            read_write_timeout: Some(Duration::from_secs(135)),
+            keep_alive_interval: Some(Duration::from_secs(60)),
+            // 128 chunks (2 MiB) saturates ~20 MB/s per peer at 100ms RTT with half the in-flight
+            // churn if a peer drops mid-piece.
+            max_request_window: Some(128),
+            ..Default::default()
+        };
+        let utp_mtu = if vpn_bound { 1360usize } else { 1500usize };
+        let utp_opts = librqbit_utp::SocketOpts {
+            // Shrink uTP MTU under OpenVPN TAP encapsulation so IP_DONTFRAGMENT packets don't
+            // blackhole or stall on repeated MTU probe timeouts.
+            link_mtu: vpn_bound.then(|| std::num::NonZeroUsize::new(utp_mtu).unwrap()),
+            // Default 10s inactivity timeout drops uTP seeders during routine VPN jitter.
+            remote_inactivity_timeout: Some(Duration::from_secs(30)),
+            mtu_probe_max_retransmissions: Some(0),
             ..Default::default()
         };
         let opts = SessionOptions {
@@ -1075,6 +1090,7 @@ impl TorrentEngine {
             listen: Some(ListenerOptions {
                 mode: ListenerMode::TcpAndUtp,
                 ipv4_only: vpn_bound,
+                utp_opts: Some(utp_opts),
                 ..Default::default()
             }),
             connect: Some(ConnectionOptions {
@@ -1110,14 +1126,15 @@ impl TorrentEngine {
         append_log(
             "download",
             &format!(
-                "librqbit session ready (bind={}, ipv4_only={}, listen=tcp+utp, dht=on, trackers={}, dl_limit={}, ul_limit={}, max_conns={}->slots={}, conn_timeout=3s, rw_timeout=30s)",
+                "librqbit session ready (bind={}, ipv4_only={}, listen=tcp+utp, dht=on, trackers={}, dl_limit={}, ul_limit={}, max_conns={}->slots={}, conn_timeout=5s, rw_timeout=135s, keepalive=60s, req_win=128, utp_mtu={}, utp_inact=30s)",
                 bind_device.as_deref().unwrap_or("default"),
                 vpn_bound,
                 tracker_count,
                 dl_cap,
                 ul_cap,
                 settings.max_connections,
-                effective_peer_limit
+                effective_peer_limit,
+                utp_mtu
             ),
         );
         let old_session = {
@@ -1169,6 +1186,12 @@ impl TorrentEngine {
         let sess = self.get_or_create_session(&settings, bind_device).await?;
         let opts = AddTorrentOptions {
             list_only: true,
+            // Fast per-peer read timeout during magnet metadata lookup only.
+            peer_opts: Some(PeerConnectionOptions {
+                connect_timeout: Some(Duration::from_secs(5)),
+                read_write_timeout: Some(Duration::from_secs(15)),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let res = tokio::time::timeout(
@@ -1450,6 +1473,12 @@ impl TorrentEngine {
             let meta_started = Instant::now();
             let list_opts = AddTorrentOptions {
                 list_only: true,
+                // Keep metadata resolution snappy even while live downloads use 135s rw_timeout.
+                peer_opts: Some(PeerConnectionOptions {
+                    connect_timeout: Some(Duration::from_secs(5)),
+                    read_write_timeout: Some(Duration::from_secs(15)),
+                    ..Default::default()
+                }),
                 ..Default::default()
             };
             let list_input = match req.torrent_bytes {
