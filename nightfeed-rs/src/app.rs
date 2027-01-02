@@ -807,14 +807,47 @@ impl NightfeedApp {
         true
     }
 
-    fn launch_download_request(&mut self, req: StartDownloadRequest) {
+    fn launch_download_request(&mut self, req: StartDownloadRequest) -> bool {
         if !self.ensure_vpn_allows_torrents() {
-            return;
+            return false;
+        }
+        let hash = search::extract_info_hash(&req.magnet);
+        if let Some((existing_id, existing_name, existing_status)) =
+            self.engine.find_active_by_hash(&hash)
+        {
+            if existing_status == "paused" {
+                self.engine.resume(&existing_id);
+                self.set_toast(format!("Resumed existing download: {}", existing_name), false);
+            } else {
+                self.set_toast(format!("Already downloading: {}", existing_name), false);
+            }
+            return false;
         }
         let vpn_st = self.vpn.status();
         let bind_dev = vpn_st.bind_address.or(vpn_st.bind_device_name);
         self.engine
-            .start_download(req, self.data.settings.clone(), bind_dev);
+            .start_download(req, self.data.settings.clone(), bind_dev)
+    }
+
+    /// Synchronously flush current downloads & app state to `store.json` right before exiting
+    /// (for app updates or window close) so no active/pending downloads are ever lost.
+    fn flush_state_before_exit(&mut self) {
+        let mut persistable: Vec<DownloadItem> = self
+            .engine
+            .list()
+            .into_iter()
+            .filter(|d| !matches!(d.status.as_str(), "done" | "error"))
+            .collect();
+        for pending in &self.pending_restore_downloads {
+            if !persistable
+                .iter()
+                .any(|d| !d.info_hash.is_empty() && d.info_hash.eq_ignore_ascii_case(&pending.info_hash))
+            {
+                persistable.push(pending.clone());
+            }
+        }
+        self.data.downloads = persistable;
+        let _ = save_app_data(&self.data);
     }
 
     fn poll_engine(&mut self, ctx: &egui::Context) {
@@ -865,12 +898,22 @@ impl NightfeedApp {
                         .map(|d| (d.id.clone(), d.status.clone()))
                         .collect();
                     self.live_downloads = list;
-                    let persistable: Vec<DownloadItem> = self
+                    let mut persistable: Vec<DownloadItem> = self
                         .live_downloads
                         .iter()
                         .filter(|d| !matches!(d.status.as_str(), "done" | "error"))
                         .cloned()
                         .collect();
+                    // Never clobber un-restored persisted downloads if an engine update fires
+                    // before VPN finishes connecting on startup.
+                    for pending in &self.pending_restore_downloads {
+                        if !persistable.iter().any(|d| {
+                            !d.info_hash.is_empty()
+                                && d.info_hash.eq_ignore_ascii_case(&pending.info_hash)
+                        }) {
+                            persistable.push(pending.clone());
+                        }
+                    }
                     let state_changed = prev_len != self.live_downloads.len()
                         || prev_statuses
                             != self
@@ -1658,7 +1701,7 @@ impl NightfeedApp {
                                         Some(&show),
                                     )
                                     .manual_override();
-                                    self.launch_download_request(StartDownloadRequest {
+                                    let started = self.launch_download_request(StartDownloadRequest {
                                         magnet: parsed.magnet,
                                         target: DownloadTarget::Episode {
                                             show,
@@ -1680,13 +1723,15 @@ impl NightfeedApp {
                                     self.manual_episode_override.clear();
                                     self.manual_year_override.clear();
                                     self.manual_media_kind = ManualMediaKind::Auto;
-                                    self.set_toast(
-                                        format!(
-                                            "Started manual TV download: {} S{:02}E{:02}",
-                                            parsed.display_name, sn, en
-                                        ),
-                                        false,
-                                    );
+                                    if started {
+                                        self.set_toast(
+                                            format!(
+                                                "Started manual TV download: {} S{:02}E{:02}",
+                                                parsed.display_name, sn, en
+                                            ),
+                                            false,
+                                        );
+                                    }
                                 }
                             } else if let Some(movie) = opt_movie {
                                 if !self.data.movies.iter().any(|m| m.tmdb_id == movie.tmdb_id) {
@@ -1714,7 +1759,7 @@ impl NightfeedApp {
                                         Some(&movie),
                                     )
                                     .manual_override();
-                                    self.launch_download_request(StartDownloadRequest {
+                                    let started = self.launch_download_request(StartDownloadRequest {
                                         magnet: parsed.magnet,
                                         target: DownloadTarget::Movie {
                                             movie,
@@ -1733,10 +1778,12 @@ impl NightfeedApp {
                                     self.manual_episode_override.clear();
                                     self.manual_year_override.clear();
                                     self.manual_media_kind = ManualMediaKind::Auto;
-                                    self.set_toast(
-                                        format!("Started manual Movie download: {}", parsed.display_name),
-                                        false,
-                                    );
+                                    if started {
+                                        self.set_toast(
+                                            format!("Started manual Movie download: {}", parsed.display_name),
+                                            false,
+                                        );
+                                    }
                                 }
                             } else {
                                 self.manual_torrent_error = Some(format!(
@@ -4249,6 +4296,7 @@ impl NightfeedApp {
             self.download_update(ctx);
         }
         if let Some(installer) = do_install_update {
+            self.flush_state_before_exit();
             self.vpn.disconnect();
             if let Err(e) = updater::launch_installer_and_exit(&installer) {
                 self.set_toast(format!("Install launch failed: {}", e), true);
@@ -11314,6 +11362,7 @@ impl NightfeedApp {
             self.download_update(&ctx);
         }
         if let Some(installer) = do_install_update {
+            self.flush_state_before_exit();
             self.vpn.disconnect();
             if let Err(e) = updater::launch_installer_and_exit(&installer) {
                 self.set_toast(format!("Install launch failed: {}", e), true);
@@ -12092,5 +12141,9 @@ impl eframe::App for NightfeedApp {
         self.render_folder_scan_modal(ctx);
         self.render_torrent_search_modal(ctx);
         self.render_epg_picker_modal(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_state_before_exit();
     }
 }

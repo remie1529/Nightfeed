@@ -478,6 +478,72 @@ fn normalize_dir_key(p: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+/// Look for an existing unclaimed `nf-*` staging directory in `process_folder` that already
+/// contains a non-empty partial file matching `best_rel` so re-adding a magnet automatically
+/// resumes from existing partial data on disk instead of starting over at 0%.
+fn find_existing_partial_work_dir(
+    process_folder: &str,
+    best_rel: &str,
+    protected_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if best_rel.trim().is_empty() {
+        return None;
+    }
+    let protected: std::collections::HashSet<String> = protected_dirs
+        .iter()
+        .map(|p| normalize_dir_key(p))
+        .collect();
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let trimmed = process_folder.trim();
+    if !trimmed.is_empty() {
+        roots.push(PathBuf::from(trimmed));
+    }
+    let default_tmp = std::env::temp_dir().join("nightfeed-rs-downloads");
+    if !roots
+        .iter()
+        .any(|r| normalize_dir_key(r) == normalize_dir_key(&default_tmp))
+    {
+        roots.push(default_tmp);
+    }
+
+    let mut best: Option<(u64, std::time::SystemTime, PathBuf)> = None;
+    for root in roots {
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let dir = ent.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().starts_with("nf-") {
+                continue;
+            }
+            if protected.contains(&normalize_dir_key(&dir)) {
+                continue;
+            }
+            let candidate = dir.join(best_rel);
+            if let Ok(meta) = fs::metadata(&candidate) {
+                if meta.is_file() && meta.len() > 0 {
+                    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    let better = match &best {
+                        None => true,
+                        Some((sz, mt, _)) => meta.len() > *sz || (meta.len() == *sz && mtime > *mt),
+                    };
+                    if better {
+                        best = Some((meta.len(), mtime, dir));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, _, p)| p)
+}
+
 /// Sweep orphaned `nf-*` staging directories in `process_folder` (and the default temp staging
 /// dir) that do not belong to any active or persisted download. Never touches folders without
 /// the `nf-` prefix.
@@ -1171,6 +1237,27 @@ impl TorrentEngine {
         })
     }
 
+    /// Returns `Some((job_id, display_name, status))` if a torrent with the same `info_hash`
+    /// is already queued, fetching metadata, downloading, or paused.
+    pub fn find_active_by_hash(&self, info_hash: &str) -> Option<(String, String, String)> {
+        let needle = info_hash.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.jobs
+            .lock()
+            .unwrap()
+            .values()
+            .find(|j| {
+                j.item.info_hash.eq_ignore_ascii_case(needle)
+                    && matches!(
+                        j.item.status.as_str(),
+                        "downloading" | "queued" | "paused" | "metadata"
+                    )
+            })
+            .map(|j| (j.item.id.clone(), j.item.name.clone(), j.item.status.clone()))
+    }
+
     pub fn pause_all_for_kill_switch(&self) {
         let handles: Vec<(String, Arc<ManagedTorrent>)> = {
             let mut g = self.jobs.lock().unwrap();
@@ -1205,7 +1292,30 @@ impl TorrentEngine {
         req: StartDownloadRequest,
         settings: AppSettings,
         bind_device: Option<String>,
-    ) {
+    ) -> bool {
+        let hash = extract_info_hash(&req.magnet);
+        if let Some((existing_id, existing_name, existing_status)) = self.find_active_by_hash(&hash) {
+            if existing_status == "paused" {
+                append_log(
+                    "download",
+                    &format!(
+                        "Duplicate magnet matches paused download {} ({}) — resuming existing job",
+                        existing_name, hash
+                    ),
+                );
+                self.resume(&existing_id);
+            } else {
+                append_log(
+                    "download",
+                    &format!(
+                        "Ignored duplicate magnet for {} ({}) — already {}",
+                        existing_name, hash, existing_status
+                    ),
+                );
+            }
+            return false;
+        }
+
         let suffix = next_job_id_suffix();
         let (id, label, show_id, show_name, season, episode, ep_title, kind, movie_id) =
             match &req.target {
@@ -1239,6 +1349,7 @@ impl TorrentEngine {
                 ),
             };
 
+        let explicit_resume_dir = req.resume_work_dir.is_some();
         let work_dir = match req.resume_work_dir {
             Some(ref existing) if !existing.as_os_str().is_empty() => existing.clone(),
             _ => {
@@ -1250,7 +1361,6 @@ impl TorrentEngine {
                 work_base.join(sanitize_name(&format!("nf-{}", id)))
             }
         };
-        let hash = extract_info_hash(&req.magnet);
 
         let item = DownloadItem {
             id: id.clone(),
@@ -1553,15 +1663,52 @@ impl TorrentEngine {
 
             // Step 2: Start actual download selecting ONLY `best_idx`, reusing the metadata bytes
             // and peers already discovered during Step 1 instead of fetching metadata twice!
+            // If no explicit resume folder was passed, check Process-Folder for an unclaimed
+            // `nf-*` staging folder that already contains a partial copy of `best_rel` so
+            // re-adding a magnet automatically resumes from disk instead of restarting at 0%.
+            let mut active_work_dir = work_dir.clone();
+            if !explicit_resume_dir {
+                let protected: Vec<PathBuf> = engine
+                    .jobs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != id.as_str())
+                    .map(|(_, j)| j.work_dir.clone())
+                    .collect();
+                let pf = settings.process_folder.clone();
+                let rel_c = best_rel.clone();
+                if let Ok(Some(reused)) = tokio::task::spawn_blocking(move || {
+                    find_existing_partial_work_dir(&pf, &rel_c, &protected)
+                })
+                .await
+                {
+                    append_log(
+                        "download",
+                        &format!(
+                            "Found existing partial download for \"{}\" in {} — resuming from disk",
+                            best_rel,
+                            reused.display()
+                        ),
+                    );
+                    active_work_dir = reused.clone();
+                    let mut g = engine.jobs.lock().unwrap();
+                    if let Some(job) = g.get_mut(&id) {
+                        job.work_dir = reused.clone();
+                        job.item.save_path = reused.to_string_lossy().to_string();
+                    }
+                }
+            }
+
             // librqbit's peer_limit semaphore covers BOTH connecting and live peers together, so
             // give 3x headroom over settings.max_connections (clamped 150..=400) so half-open
             // connects on public swarms never starve live seeders.
-            let _ = fs::create_dir_all(&work_dir);
+            let _ = fs::create_dir_all(&active_work_dir);
             let peer_limit = ((settings.max_connections as usize).saturating_mul(3)).clamp(150, 400);
             let add_opts = AddTorrentOptions {
                 only_files: Some(vec![best_idx]),
                 overwrite: true,
-                output_folder: Some(work_dir.to_string_lossy().to_string()),
+                output_folder: Some(active_work_dir.to_string_lossy().to_string()),
                 peer_limit: Some(peer_limit),
                 initial_peers: (!seen_peers.is_empty()).then_some(seen_peers),
                 ..Default::default()
@@ -1626,6 +1773,7 @@ impl TorrentEngine {
                 }
             }
         });
+        true
     }
 
     fn mark_error(&self, id: &str, err: String) {
@@ -1724,7 +1872,16 @@ impl TorrentEngine {
     }
 
     pub fn cancel(&self, id: &str) {
-        let removed = self.jobs.lock().unwrap().remove(id);
+        let (removed, shared_rq_id) = {
+            let mut g = self.jobs.lock().unwrap();
+            let rem = g.remove(id);
+            let shared = rem
+                .as_ref()
+                .and_then(|j| j.rqbit_id)
+                .map(|rid| g.values().any(|other| other.rqbit_id == Some(rid)))
+                .unwrap_or(false);
+            (rem, shared)
+        };
         self.emit_snapshot();
         if let Some(mut job) = removed {
             // Release ManagedTorrent handle before deleting so Windows releases open file handles.
@@ -1739,7 +1896,7 @@ impl TorrentEngine {
                 ),
             );
             let sess = self.session_state.lock().unwrap().session.clone();
-            let rq_id = job.rqbit_id;
+            let rq_id = if shared_rq_id { None } else { job.rqbit_id };
             let work_dir = job.work_dir;
             self.rt.spawn(async move {
                 if let (Some(s), Some(rid)) = (sess, rq_id) {
@@ -2223,6 +2380,38 @@ fn find_largest_video_in(dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn find_existing_partial_work_dir_resumes_unclaimed_partial_and_skips_active() {
+        let tmp = std::env::temp_dir().join("nightfeed-rs-partial-resume-test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let dir_old = tmp.join("nf-movie-1-1000");
+        let dir_active = tmp.join("nf-movie-1-2000");
+        fs::create_dir_all(&dir_old).unwrap();
+        fs::create_dir_all(&dir_active).unwrap();
+        fs::write(dir_old.join("Movie.2026.2160p.mkv"), vec![1u8; 4096]).unwrap();
+        fs::write(dir_active.join("Movie.2026.2160p.mkv"), vec![1u8; 8192]).unwrap();
+
+        // Active dir is protected -> must find `dir_old` instead
+        let found = find_existing_partial_work_dir(
+            &tmp.to_string_lossy(),
+            "Movie.2026.2160p.mkv",
+            &[dir_active.clone()],
+        );
+        assert_eq!(found, Some(dir_old.clone()));
+
+        // When both are protected -> returns None
+        let none = find_existing_partial_work_dir(
+            &tmp.to_string_lossy(),
+            "Movie.2026.2160p.mkv",
+            &[dir_active, dir_old],
+        );
+        assert_eq!(none, None);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn job_id_suffix_is_unique_even_within_same_millisecond() {
