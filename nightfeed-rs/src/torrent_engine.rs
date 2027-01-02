@@ -889,6 +889,50 @@ impl TorrentEngine {
         Ok(session)
     }
 
+    /// Fetch lightweight torrent metadata (`list_only`) over the VPN-bound `librqbit` session
+    /// for a bare magnet link (one without `&dn=`), returning `(name, video_file_names, torrent_bytes)`
+    /// so we can detect whether it's a TV Show or Movie before starting the download.
+    pub async fn fetch_magnet_metadata_preview(
+        &self,
+        magnet: String,
+        settings: AppSettings,
+        bind_device: Option<String>,
+    ) -> Result<(String, Vec<String>, Vec<u8>)> {
+        let sess = self.get_or_create_session(&settings, bind_device).await?;
+        let opts = AddTorrentOptions {
+            list_only: true,
+            ..Default::default()
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(45),
+            sess.add_torrent(AddTorrent::from_url(&magnet), Some(opts)),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Timed out fetching magnet metadata (no peers reachable — try selecting TV Show or Movie manually)"
+            )
+        })??;
+
+        let AddTorrentResponse::ListOnly(lo) = res else {
+            return Err(anyhow::anyhow!("Unexpected metadata response"));
+        };
+        let name = lo
+            .info
+            .name()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let mut files: Vec<(String, u64)> = lo
+            .info
+            .iter_file_details()
+            .map(|fd| (fd.filename.to_string(), fd.len))
+            .filter(|(f, _)| is_valid_video(f) && !is_sample(f))
+            .collect();
+        files.sort_by(|a, b| b.1.cmp(&a.1));
+        let file_names = files.into_iter().map(|(f, _)| f).collect();
+        Ok((name, file_names, lo.torrent_bytes.to_vec()))
+    }
+
     pub fn list(&self) -> Vec<DownloadItem> {
         self.jobs
             .lock()

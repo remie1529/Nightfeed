@@ -590,9 +590,18 @@ pub async fn import_scan_candidates(
 // Manual Magnet & `.torrent` File Parser
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualMediaKind {
+    Auto,
+    TvShow,
+    Movie,
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedManualTorrent {
     pub display_name: String,
+    /// False when a bare magnet link had no `&dn=` parameter and fell back to the raw infoHash.
+    pub has_display_name: bool,
     pub magnet: String,
     pub torrent_bytes: Option<Vec<u8>>,
     pub source_torrent_file: Option<PathBuf>,
@@ -602,9 +611,64 @@ pub struct ParsedManualTorrent {
     pub year: Option<i32>,
 }
 
+impl ParsedManualTorrent {
+    /// Populate metadata parsed from live torrent metadata (`list_only`) when a bare magnet
+    /// had no `&dn=` parameter (or when a multi-file torrent's video filename has `SxxExx`).
+    pub fn apply_metadata_name(&mut self, name: &str, file_names: &[String]) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            self.display_name = trimmed.to_string();
+            self.has_display_name = true;
+            let (title, s, e, y) = parse_release_title_metadata(trimmed);
+            self.parsed_title = title;
+            self.season = s;
+            self.episode = e;
+            self.year = y;
+        }
+        // If torrent name didn't expose SxxExx (e.g. generic folder name), scan video filenames.
+        if self.season.is_none() || self.episode.is_none() {
+            for fname in file_names {
+                let (_, fs, fe, fy) = parse_release_title_metadata(fname);
+                if fs.is_some() && fe.is_some() {
+                    if self.parsed_title.is_empty() {
+                        let (ft, _, _, _) = parse_release_title_metadata(fname);
+                        if !ft.is_empty() {
+                            self.parsed_title = ft;
+                        }
+                    }
+                    if self.season.is_none() {
+                        self.season = fs;
+                    }
+                    if self.episode.is_none() {
+                        self.episode = fe;
+                    }
+                    break;
+                }
+                if self.year.is_none() && fy.is_some() {
+                    self.year = fy;
+                }
+            }
+        }
+    }
+}
+
+fn strip_release_noise(raw: &str) -> String {
+    static RE_NOISE: OnceLock<Regex> = OnceLock::new();
+    let re = RE_NOISE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:2160p|1080p|720p|480p|4k|uhd|hdr10\+?|hdr|dv|dolby|web[- ]?dl|webrip|bluray|blu[- ]?ray|bdrip|brrip|hdrip|dvdrip|hdtv|remux|x264|x265|h\.?264|h\.?265|hevc|av1|aac|ddp|ac3|atmos|10bit|proper|repack|extended|unrated|directors\.?cut)\b.*$")
+            .unwrap()
+    });
+    re.replace(raw, "")
+        .trim()
+        .trim_end_matches(['(', '[', '-', ' '])
+        .trim()
+        .to_string()
+}
+
 fn parse_release_title_metadata(raw_name: &str) -> (String, Option<i32>, Option<i32>, Option<i32>) {
     static RE_SE: OnceLock<Regex> = OnceLock::new();
     static RE_X: OnceLock<Regex> = OnceLock::new();
+    static RE_SEASON_ONLY: OnceLock<Regex> = OnceLock::new();
     static RE_YEAR: OnceLock<Regex> = OnceLock::new();
 
     let clean = raw_name.replace(['.', '_', '+'], " ");
@@ -612,7 +676,7 @@ fn parse_release_title_metadata(raw_name: &str) -> (String, Option<i32>, Option<
         .get_or_init(|| Regex::new(r"(?i)^(.*?)\bS(\d{1,2})E(\d{1,3})\b").unwrap())
         .captures(&clean)
     {
-        let title = cap[1].trim().trim_end_matches('-').trim().to_string();
+        let title = strip_release_noise(cap[1].trim().trim_end_matches('-').trim());
         let s = cap[2].parse::<i32>().ok();
         let e = cap[3].parse::<i32>().ok();
         return (title, s, e, None);
@@ -621,26 +685,40 @@ fn parse_release_title_metadata(raw_name: &str) -> (String, Option<i32>, Option<
         .get_or_init(|| Regex::new(r"(?i)^(.*?)\b(\d{1,2})x(\d{1,3})\b").unwrap())
         .captures(&clean)
     {
-        let title = cap[1].trim().trim_end_matches('-').trim().to_string();
+        let title = strip_release_noise(cap[1].trim().trim_end_matches('-').trim());
         let s = cap[2].parse::<i32>().ok();
         let e = cap[3].parse::<i32>().ok();
         return (title, s, e, None);
+    }
+    if let Some(cap) = RE_SEASON_ONLY
+        .get_or_init(|| Regex::new(r"(?i)^(.*?)\b(?:S(\d{1,2})|Season\s+(\d{1,2}))\b").unwrap())
+        .captures(&clean)
+    {
+        let title = strip_release_noise(cap[1].trim().trim_end_matches('-').trim());
+        let s = cap
+            .get(2)
+            .or_else(|| cap.get(3))
+            .and_then(|m| m.as_str().parse::<i32>().ok());
+        if !title.is_empty() && s.is_some() {
+            return (title, s, None, None);
+        }
     }
     if let Some(cap) = RE_YEAR
         .get_or_init(|| Regex::new(r"^(.*?)\b(19\d{2}|20\d{2})\b").unwrap())
         .captures(&clean)
     {
-        let title = cap[1]
-            .trim()
-            .trim_end_matches(['(', '[', '-'])
-            .trim()
-            .to_string();
+        let title = strip_release_noise(
+            cap[1]
+                .trim()
+                .trim_end_matches(['(', '[', '-'])
+                .trim(),
+        );
         let y = cap[2].parse::<i32>().ok();
         if !title.is_empty() {
             return (title, None, None, y);
         }
     }
-    (clean.trim().to_string(), None, None, None)
+    (strip_release_noise(clean.trim()), None, None, None)
 }
 
 pub fn parse_manual_magnet(magnet: &str) -> Result<ParsedManualTorrent> {
@@ -653,15 +731,22 @@ pub fn parse_manual_magnet(magnet: &str) -> Result<ParsedManualTorrent> {
         return Err(anyhow!("Could not find an infoHash (btih) in magnet link"));
     }
     static RE_DN: OnceLock<Regex> = OnceLock::new();
-    let dn = RE_DN
+    let decoded_dn = RE_DN
         .get_or_init(|| Regex::new(r"(?i)[?&]dn=([^&]+)").unwrap())
         .captures(trimmed)
         .and_then(|c| urlencoding::decode(&c[1]).ok().map(|s| s.into_owned()))
-        .map(|s| s.replace('+', " "))
-        .unwrap_or_else(|| hash.clone());
-    let (parsed_title, season, episode, year) = parse_release_title_metadata(&dn);
+        .map(|s| s.replace('+', " ").trim().to_string())
+        .filter(|s| !s.is_empty());
+    let has_display_name = decoded_dn.is_some();
+    let dn = decoded_dn.unwrap_or_else(|| hash.clone());
+    let (parsed_title, season, episode, year) = if has_display_name {
+        parse_release_title_metadata(&dn)
+    } else {
+        (String::new(), None, None, None)
+    };
     Ok(ParsedManualTorrent {
         display_name: dn,
+        has_display_name,
         magnet: trimmed.to_string(),
         torrent_bytes: None,
         source_torrent_file: None,
@@ -773,6 +858,7 @@ pub fn parse_manual_torrent_file(path: &Path) -> Result<ParsedManualTorrent> {
     let (parsed_title, season, episode, year) = parse_release_title_metadata(&display_name);
     Ok(ParsedManualTorrent {
         display_name,
+        has_display_name: true,
         magnet,
         torrent_bytes: Some(bytes),
         source_torrent_file: Some(path.to_path_buf()),
@@ -793,9 +879,35 @@ mod tests {
             "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Bad.Monkey.S02E05.1080p.WEB-DL.mkv",
         )
         .unwrap();
+        assert!(m.has_display_name);
         assert_eq!(m.parsed_title, "Bad Monkey");
         assert_eq!(m.season, Some(2));
         assert_eq!(m.episode, Some(5));
+
+        // Bare magnet without &dn= falls back cleanly to metadata preview
+        let mut bare = parse_manual_magnet(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        )
+        .unwrap();
+        assert!(!bare.has_display_name);
+        assert!(bare.parsed_title.is_empty());
+        bare.apply_metadata_name(
+            "Bad.Monkey.S02.1080p.WEB-DL",
+            &["Bad.Monkey.S02E05.1080p.WEB-DL.mkv".to_string()],
+        );
+        assert!(bare.has_display_name);
+        assert_eq!(bare.parsed_title, "Bad Monkey");
+        assert_eq!(bare.season, Some(2));
+        assert_eq!(bare.episode, Some(5));
+
+        // Quality-tagged movie without explicit year strips release noise
+        let m2 = parse_manual_magnet(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=The.Matrix.1080p.BluRay.x264-GROUP",
+        )
+        .unwrap();
+        assert_eq!(m2.parsed_title, "The Matrix");
+        assert_eq!(m2.season, None);
+        assert_eq!(m2.episode, None);
 
         // Minimal valid bencode: d4:infod4:name26:Inception.2010.1080p.mkv12:piece lengthi16384eee
         let bencode = b"d4:infod4:name24:Inception.2010.1080p.mkv12:piece lengthi16384eee";

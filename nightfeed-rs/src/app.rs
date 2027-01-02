@@ -3,8 +3,8 @@ use crate::ftp;
 use crate::hunt::{self, pick_next_candidate, tried_episode_key, tried_movie_key};
 use crate::imdb;
 use crate::library_scan::{
-    self, FolderScanImportOutcome, FolderScanPreview, ParsedManualTorrent, ScanMatchStatus,
-    ScanScope,
+    self, FolderScanImportOutcome, FolderScanPreview, ManualMediaKind, ParsedManualTorrent,
+    ScanMatchStatus, ScanScope,
 };
 use crate::live_tv::{self, LiveTvManager};
 use crate::mcp::{self, McpEvent, McpManager};
@@ -292,6 +292,11 @@ pub struct NightfeedApp {
     // Manual Magnet / .torrent upload state (Downloads screen)
     manual_torrent_open: bool,
     manual_magnet_input: String,
+    manual_media_kind: ManualMediaKind,
+    manual_title_override: String,
+    manual_season_override: String,
+    manual_episode_override: String,
+    manual_year_override: String,
     manual_torrent_busy: bool,
     manual_torrent_error: Option<String>,
 
@@ -633,6 +638,11 @@ impl NightfeedApp {
             selected_movies_bulk: HashSet::new(),
             manual_torrent_open: false,
             manual_magnet_input: String::new(),
+            manual_media_kind: ManualMediaKind::Auto,
+            manual_title_override: String::new(),
+            manual_season_override: String::new(),
+            manual_episode_override: String::new(),
+            manual_year_override: String::new(),
             manual_torrent_busy: false,
             manual_torrent_error: None,
             torrent_search_ctx: None,
@@ -1659,8 +1669,16 @@ impl NightfeedApp {
                                         source_torrent_file: parsed.source_torrent_file,
                                     });
                                     self.manual_magnet_input.clear();
+                                    self.manual_title_override.clear();
+                                    self.manual_season_override.clear();
+                                    self.manual_episode_override.clear();
+                                    self.manual_year_override.clear();
+                                    self.manual_media_kind = ManualMediaKind::Auto;
                                     self.set_toast(
-                                        format!("Started manual download: {}", parsed.display_name),
+                                        format!(
+                                            "Started manual TV download: {} S{:02}E{:02}",
+                                            parsed.display_name, sn, en
+                                        ),
                                         false,
                                     );
                                 }
@@ -1704,8 +1722,13 @@ impl NightfeedApp {
                                         source_torrent_file: parsed.source_torrent_file,
                                     });
                                     self.manual_magnet_input.clear();
+                                    self.manual_title_override.clear();
+                                    self.manual_season_override.clear();
+                                    self.manual_episode_override.clear();
+                                    self.manual_year_override.clear();
+                                    self.manual_media_kind = ManualMediaKind::Auto;
                                     self.set_toast(
-                                        format!("Started manual download: {}", parsed.display_name),
+                                        format!("Started manual Movie download: {}", parsed.display_name),
                                         false,
                                     );
                                 }
@@ -2771,7 +2794,7 @@ impl NightfeedApp {
         if self.manual_torrent_busy {
             return;
         }
-        let parsed = match parsed {
+        let mut parsed = match parsed {
             Ok(p) => p,
             Err(e) => {
                 self.manual_torrent_error = Some(e);
@@ -2783,13 +2806,103 @@ impl NightfeedApp {
         }
         self.manual_torrent_busy = true;
         self.manual_torrent_error = None;
+        let kind = self.manual_media_kind;
+        let title_override = self.manual_title_override.trim().to_string();
+        let season_override = self
+            .manual_season_override
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .filter(|&n| n >= 0);
+        let episode_override = self
+            .manual_episode_override
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .filter(|&n| n >= 0);
+        let year_override = self
+            .manual_year_override
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .filter(|&y| (1880..=2100).contains(&y));
         let shows = self.data.shows.clone();
         let movies = self.data.movies.clone();
+        let settings = self.data.settings.clone();
+        let vpn_st = self.vpn.status();
+        let bind_dev = vpn_st.bind_address.or(vpn_st.bind_device_name);
+        let engine = self.engine.clone();
         let tx = self.bg_tx.clone();
         let c = ctx.clone();
         self.rt.spawn(async move {
-            let is_ep = parsed.season.is_some() && parsed.episode.is_some();
+            // Bare magnet (no `&dn=`) or season-only name without explicit overrides:
+            // fetch lightweight metadata (`list_only`) over the VPN session to learn the
+            // real torrent name & video filenames before matching TVMaze/IMDb.
+            let needs_metadata = parsed.torrent_bytes.is_none()
+                && title_override.is_empty()
+                && (!parsed.has_display_name
+                    || (kind == ManualMediaKind::Auto
+                        && parsed.season.is_some()
+                        && parsed.episode.is_none()));
+            if needs_metadata {
+                append_log(
+                    "download",
+                    "Manual magnet has no display name — fetching torrent metadata to detect TV show vs Movie…",
+                );
+                match engine
+                    .fetch_magnet_metadata_preview(parsed.magnet.clone(), settings, bind_dev)
+                    .await
+                {
+                    Ok((meta_name, file_names, bytes)) => {
+                        parsed.apply_metadata_name(&meta_name, &file_names);
+                        if !bytes.is_empty() {
+                            parsed.torrent_bytes = Some(bytes);
+                        }
+                        append_log(
+                            "download",
+                            &format!(
+                                "Manual magnet metadata resolved: name=\"{}\" -> title=\"{}\" S={:?} E={:?} year={:?}",
+                                meta_name,
+                                parsed.parsed_title,
+                                parsed.season,
+                                parsed.episode,
+                                parsed.year
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        if !parsed.has_display_name {
+                            let _ = tx.send(BgEvent::ManualTorrentResolved(Err(e.to_string())));
+                            c.request_repaint();
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if !title_override.is_empty() {
+                parsed.parsed_title = title_override;
+            }
+            if let Some(s) = season_override {
+                parsed.season = Some(s);
+            }
+            if let Some(e) = episode_override {
+                parsed.episode = Some(e);
+            }
+            if let Some(y) = year_override {
+                parsed.year = Some(y);
+            }
+
             let q = parsed.parsed_title.trim().to_string();
+            if q.is_empty() {
+                let _ = tx.send(BgEvent::ManualTorrentResolved(Err(
+                    "Could not detect a title — select TV Show or Movie and enter the title."
+                        .into(),
+                )));
+                c.request_repaint();
+                return;
+            }
+
             let norm = |s: &str| {
                 s.chars()
                     .filter(|c| c.is_alphanumeric() || c.is_whitespace())
@@ -2797,55 +2910,80 @@ impl NightfeedApp {
                     .to_ascii_lowercase()
             };
             let q_norm = norm(&q);
-            let res: Result<(ParsedManualTorrent, Option<Show>, Option<Movie>), String> = if is_ep {
-                let existing = shows
+
+            let find_tv = async |q_str: &str, q_n: &str| -> Result<Option<Show>, String> {
+                if let Some(s) = shows
                     .iter()
-                    .find(|s| !q_norm.is_empty() && norm(&s.name) == q_norm)
-                    .cloned();
-                if let Some(s) = existing {
-                    Ok((parsed, Some(s), None))
-                } else {
-                    match tvmaze::search_shows(&q).await {
-                        Ok(hits) if !hits.is_empty() => {
-                            match tvmaze::fetch_show_with_episodes(hits[0].id).await {
-                                Ok(s) => Ok((parsed, Some(s), None)),
-                                Err(e) => Err(format!("Could not fetch TVMaze show: {}", e)),
-                            }
-                        }
-                        _ => Ok((parsed, None, None)),
-                    }
+                    .find(|s| !q_n.is_empty() && norm(&s.name) == q_n)
+                    .cloned()
+                {
+                    return Ok(Some(s));
                 }
-            } else {
-                let existing = movies
-                    .iter()
-                    .find(|m| !q_norm.is_empty() && norm(&m.title) == q_norm)
-                    .cloned();
-                if let Some(m) = existing {
-                    Ok((parsed, None, Some(m)))
-                } else {
-                    let mq = match parsed.year {
-                        Some(y) => format!("{} {}", q, y),
-                        None => q.clone(),
-                    };
-                    match imdb::search_movies(&mq).await {
-                        Ok(hits) if !hits.is_empty() => {
-                            let h = &hits[0];
-                            match imdb::fetch_movie_detail(
-                                h.id,
-                                Some(&h.title),
-                                h.poster_url.clone(),
-                                h.release_year,
-                            )
-                            .await
-                            {
-                                Ok(m) => Ok((parsed, None, Some(m))),
-                                Err(e) => Err(format!("Could not fetch IMDb movie: {}", e)),
-                            }
-                        }
-                        _ => Ok((parsed, None, None)),
-                    }
+                match tvmaze::search_shows(q_str).await {
+                    Ok(hits) if !hits.is_empty() => tvmaze::fetch_show_with_episodes(hits[0].id)
+                        .await
+                        .map(Some)
+                        .map_err(|e| format!("Could not fetch TVMaze show: {}", e)),
+                    _ => Ok(None),
                 }
             };
+
+            let find_movie = async |q_str: &str,
+                                    q_n: &str,
+                                    yr: Option<i32>|
+                   -> Result<Option<Movie>, String> {
+                if let Some(m) = movies
+                    .iter()
+                    .find(|m| !q_n.is_empty() && norm(&m.title) == q_n)
+                    .cloned()
+                {
+                    return Ok(Some(m));
+                }
+                let mq = match yr {
+                    Some(y) => format!("{} {}", q_str, y),
+                    None => q_str.to_string(),
+                };
+                match imdb::search_movies(&mq).await {
+                    Ok(hits) if !hits.is_empty() => {
+                        let h = &hits[0];
+                        imdb::fetch_movie_detail(
+                            h.id,
+                            Some(&h.title),
+                            h.poster_url.clone(),
+                            h.release_year,
+                        )
+                        .await
+                        .map(Some)
+                        .map_err(|e| format!("Could not fetch IMDb movie: {}", e))
+                    }
+                    _ => Ok(None),
+                }
+            };
+
+            let res: Result<(ParsedManualTorrent, Option<Show>, Option<Movie>), String> =
+                match kind {
+                    ManualMediaKind::TvShow => find_tv(&q, &q_norm)
+                        .await
+                        .map(|opt_s| (parsed, opt_s, None)),
+                    ManualMediaKind::Movie => find_movie(&q, &q_norm, parsed.year)
+                        .await
+                        .map(|opt_m| (parsed, None, opt_m)),
+                    ManualMediaKind::Auto => {
+                        if parsed.season.is_some() {
+                            find_tv(&q, &q_norm)
+                                .await
+                                .map(|opt_s| (parsed, opt_s, None))
+                        } else {
+                            match find_movie(&q, &q_norm, parsed.year).await {
+                                Ok(Some(m)) => Ok((parsed, None, Some(m))),
+                                Ok(None) => find_tv(&q, &q_norm)
+                                    .await
+                                    .map(|opt_s| (parsed, opt_s, None)),
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                };
             let _ = tx.send(BgEvent::ManualTorrentResolved(res));
             c.request_repaint();
         });
@@ -6543,9 +6681,78 @@ impl NightfeedApp {
             card(ui, |ui| {
                 ui.label(text_semibold("Add manual magnet or .torrent file", 14.0));
                 ui.label(text_dim(
-                    "Auto-detects the TV episode or Movie title, adds it to your library if needed, and queues the download.",
+                    "Auto-detects TV show or Movie (including bare magnets via torrent metadata), or choose TV Show / Movie manually below.",
                     12.0,
                 ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(text_muted("Type:", 12.0));
+                    if filter_pill(ui, self.manual_media_kind == ManualMediaKind::Auto, "Auto")
+                        .clicked()
+                    {
+                        self.manual_media_kind = ManualMediaKind::Auto;
+                    }
+                    if filter_pill(
+                        ui,
+                        self.manual_media_kind == ManualMediaKind::TvShow,
+                        "TV Show",
+                    )
+                    .clicked()
+                    {
+                        self.manual_media_kind = ManualMediaKind::TvShow;
+                    }
+                    if filter_pill(
+                        ui,
+                        self.manual_media_kind == ManualMediaKind::Movie,
+                        "Movie",
+                    )
+                    .clicked()
+                    {
+                        self.manual_media_kind = ManualMediaKind::Movie;
+                    }
+                });
+                if self.manual_media_kind == ManualMediaKind::TvShow {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(text_muted("Title:", 12.0));
+                        ui.add(input_singleline(
+                            &mut self.manual_title_override,
+                            "Auto from torrent (or type show name)",
+                            230.0,
+                        ));
+                        ui.add_space(6.0);
+                        ui.label(text_muted("Season:", 12.0));
+                        ui.add(input_singleline(
+                            &mut self.manual_season_override,
+                            "Auto",
+                            54.0,
+                        ));
+                        ui.add_space(4.0);
+                        ui.label(text_muted("Episode:", 12.0));
+                        ui.add(input_singleline(
+                            &mut self.manual_episode_override,
+                            "Auto",
+                            54.0,
+                        ));
+                    });
+                } else if self.manual_media_kind == ManualMediaKind::Movie {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(text_muted("Title:", 12.0));
+                        ui.add(input_singleline(
+                            &mut self.manual_title_override,
+                            "Auto from torrent (or type movie title)",
+                            260.0,
+                        ));
+                        ui.add_space(6.0);
+                        ui.label(text_muted("Year:", 12.0));
+                        ui.add(input_singleline(
+                            &mut self.manual_year_override,
+                            "Auto",
+                            68.0,
+                        ));
+                    });
+                }
                 ui.add_space(8.0);
                 let mut add_magnet_clicked = false;
                 let mut pick_torrent_clicked = false;
