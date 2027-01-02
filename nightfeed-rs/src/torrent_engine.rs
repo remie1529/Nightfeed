@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
@@ -313,6 +314,14 @@ async fn probe_unicast_if_only(bd: &librqbit_dualstack_sockets::BindDevice) -> S
         }
         Err(_) => "timed out".into(),
     }
+}
+
+static NEXT_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_job_id_suffix() -> String {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let seq = NEXT_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{}", now_ms, seq)
 }
 
 #[derive(Clone)]
@@ -1197,7 +1206,7 @@ impl TorrentEngine {
         settings: AppSettings,
         bind_device: Option<String>,
     ) {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let suffix = next_job_id_suffix();
         let (id, label, show_id, show_name, season, episode, ep_title, kind, movie_id) =
             match &req.target {
                 DownloadTarget::Episode {
@@ -1207,7 +1216,7 @@ impl TorrentEngine {
                     episode_title,
                     ..
                 } => (
-                    format!("{}-S{}E{}-{}", show.tmdb_id, season, episode, now_ms),
+                    format!("{}-S{}E{}-{}", show.tmdb_id, season, episode, suffix),
                     format!("{} S{:02}E{:02}", show.name, season, episode),
                     show.tmdb_id,
                     show.name.clone(),
@@ -1218,7 +1227,7 @@ impl TorrentEngine {
                     None,
                 ),
                 DownloadTarget::Movie { movie, .. } => (
-                    format!("movie-{}-{}", movie.tmdb_id, now_ms),
+                    format!("movie-{}-{}", movie.tmdb_id, suffix),
                     movie.title.clone(),
                     movie.tmdb_id,
                     movie.title.clone(),
@@ -2214,6 +2223,16 @@ fn find_largest_video_in(dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn job_id_suffix_is_unique_even_within_same_millisecond() {
+        let a = next_job_id_suffix();
+        let b = next_job_id_suffix();
+        let c = next_job_id_suffix();
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_ne!(a, c);
+    }
 
     #[test]
     fn rqbit_speed_converts_mib_per_sec_to_bytes_per_sec() {
